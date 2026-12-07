@@ -1,0 +1,30 @@
+# Proxy HTTPS do FinCore. DOMAIN e ACME_EMAIL vêm do .env (compose.prod.yaml).
+# O Caddy obtém e renova o certificado sozinho e redireciona HTTP para HTTPS.
+{
+	email {$ACME_EMAIL}
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	# Formulários, OFX colado e JSON do Inertia ficam bem abaixo disso.
+	request_body {
+		max_size 10MB
+	}
+
+	# Arquivos do Vite têm hash no nome: podem ficar em cache por 1 ano.
+	@assets path /static/build/assets/*
+	header @assets {
+		defer
+		Cache-Control "public, max-age=31536000, immutable"
+	}
+	header -Server
+
+	# O Caddy descarta X-Forwarded-For vindo do cliente e envia o IP real ao app.
+	reverse_proxy app:8080
+
+	log {
+		output stdout
+		format json
+	}
+}

@@ -19,7 +19,6 @@ from fincore.presentation.web import (
     _journal_lines_from_form,
     _redirect,
     _render_accounting,
-    _response,
     _valid_csrf,
     login_required,
 )
@@ -29,9 +28,7 @@ def register_accounting_routes(app: object) -> None:
     @app.get("/accounting")
     @login_required
     async def accounting_page(request: Request, current: CurrentUser) -> Response:
-        return _response(
-            await _render_accounting(request, current[0], await current[1].organization)
-        )
+        return await _render_accounting(request, current, await current[1].organization)
 
     @app.post("/accounting/accounts")
     @login_required
@@ -51,26 +48,22 @@ def register_accounting_routes(app: object) -> None:
                 form.get("account_kind", "analytic") == "synthetic",
             )
         except (ValueError, KeyError) as exc:
-            return _response(
-                await _render_accounting(
-                    request,
-                    current[0],
-                    organization,
-                    str(exc) or "Selecione uma conta superior válida.",
-                    open_drawer="account",
-                ),
-                400,
+            return await _render_accounting(
+                request,
+                current,
+                organization,
+                str(exc) or "Selecione uma conta superior válida.",
+                open_drawer="account",
+                status=400,
             )
         except IntegrityError:
-            return _response(
-                await _render_accounting(
-                    request,
-                    current[0],
-                    organization,
-                    "Este código contábil já está em uso.",
-                    open_drawer="account",
-                ),
-                409,
+            return await _render_accounting(
+                request,
+                current,
+                organization,
+                "Este código contábil já está em uso.",
+                open_drawer="account",
+                status=409,
             )
         return _redirect("/accounting")
 
@@ -93,22 +86,17 @@ def register_accounting_routes(app: object) -> None:
             if form.get("action") == "post":
                 await post_journal_entry(organization, entry.id)
         except (ValueError, KeyError) as exc:
-            return _response(
-                await _render_accounting(
-                    request, current[0], organization, str(exc), open_drawer="entry"
-                ),
-                400,
+            return await _render_accounting(
+                request, current, organization, str(exc), open_drawer="entry", status=400
             )
         except IntegrityError:
-            return _response(
-                await _render_accounting(
-                    request,
-                    current[0],
-                    organization,
-                    "Não foi possível salvar o lançamento.",
-                    open_drawer="entry",
-                ),
-                409,
+            return await _render_accounting(
+                request,
+                current,
+                organization,
+                "Não foi possível salvar o lançamento.",
+                open_drawer="entry",
+                status=409,
             )
         return _redirect("/accounting")
 
@@ -130,9 +118,7 @@ def register_accounting_routes(app: object) -> None:
             if form.get("action") == "post":
                 await post_journal_entry(organization, entry.id)
         except (ValueError, KeyError) as exc:
-            return _response(
-                await _render_accounting(request, current[0], organization, str(exc)), 400
-            )
+            return await _render_accounting(request, current, organization, str(exc), status=400)
         return _redirect("/accounting")
 
     @app.post("/accounting/journals/:entry_id/post")
@@ -145,9 +131,7 @@ def register_accounting_routes(app: object) -> None:
         try:
             await post_journal_entry(organization, UUID(request.path_params["entry_id"]))
         except (ValueError, KeyError) as exc:
-            return _response(
-                await _render_accounting(request, current[0], organization, str(exc)), 400
-            )
+            return await _render_accounting(request, current, organization, str(exc), status=400)
         return _redirect("/accounting")
 
     @app.post("/accounting/journals/:entry_id/reverse")
@@ -162,7 +146,5 @@ def register_accounting_routes(app: object) -> None:
                 organization, current[0], UUID(request.path_params["entry_id"])
             )
         except (ValueError, KeyError) as exc:
-            return _response(
-                await _render_accounting(request, current[0], organization, str(exc)), 400
-            )
+            return await _render_accounting(request, current, organization, str(exc), status=400)
         return _redirect("/accounting")

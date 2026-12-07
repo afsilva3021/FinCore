@@ -184,3 +184,22 @@ Fases 1–7 validadas para o escopo implementado, com API v1 de escrita validada
 - [x] Screenshots em `docs/screenshots/` capturados no Chromium a partir do seed (desktop 2x, tema escuro e celular).
 - [x] Corrigido: visão geral não exibia saldos por conta (variável `balances` nunca enviada); "Administrador" fixo no perfil; textos "até 100/200" após a paginação.
 - [ ] Demo online: depende de hospedagem e domínio do responsável pelo projeto.
+
+## Interface React + Inertia.js (2026-12-06)
+
+- [x] Adaptador Inertia para Robyn (`presentation/inertia.py`), template raiz `templates/app.html` e props compartilhadas (`auth`, `csrf`, `errors`).
+- [x] 18 componentes de página em `frontend/src/pages/` substituem os templates Jinja e o `static/js/app.js` (removidos): login, cadastro, visão geral, contas, categorias, transações, títulos a pagar/receber, contatos, membros, contabilidade, conciliação, relatórios, simuladores e acesso negado.
+- [x] Drawer, modal de confirmação, máscaras, consulta de CEP, sugestão de categoria, linhas do diário e leitura de arquivo OFX portados para React.
+- [x] CSP sem CDN; Bootstrap/Font Awesome no bundle.
+- [x] Dockerfile com estágio de build Node; CI roda `npm ci`, `npm test` e `npm run build`.
+- [x] Validado neste ambiente: `uv run ruff check .`, `uv run ruff format --check .`, `uv run pytest` (120 passaram, 45 de integração ignorados sem `DATABASE_URL`), `npm --prefix frontend test` (24 passaram: funções e renderização de todas as páginas), `npm --prefix frontend run build`.
+- [x] 2026-12-07: testes de integração executados no PostgreSQL de teste (`db-test`): 165 passaram com o usuário dono e 165 com o usuário restrito do banco. Imagem Docker com estágio Node construída; o container serve `/health` e os assets do bundle.
+- [ ] Navegação manual nas telas com navegador real (não havia navegador disponível no ambiente da implementação).
+
+## Produção em VPS (2026-12-07)
+
+- [x] `compose.prod.yaml` + `deploy/Caddyfile` (validado com `caddy validate` e `docker compose config`).
+- [x] `APP_ENV=production` com checagens de inicialização, `TRUSTED_PROXIES` com CIDR, `ALLOW_REGISTRATION` e `fincore-create-owner`; testes unitários em `tests/unit/test_deploy_security.py`.
+- [x] `scripts/init-production-env.py`, `scripts/backup.sh` e `scripts/deploy.sh`; guia em `docs/deploy.md`.
+- [x] Ensaio local completo num projeto Compose isolado (`fincore-prodtest`, domínio `localhost` com certificado interno do Caddy): build, migrate, app e proxy saudáveis; HTTP→HTTPS (308); HSTS e cookie `Secure`; cache imutável e gzip nos assets; porta 8080 não publicada; `/register` redireciona e `registration_open=false`; `fincore-create-owner` criou o proprietário e o login pelo proxy chegou ao Dashboard; `X-Forwarded-For` forjado pelo cliente foi descartado; `backup.sh` gerou dump verificado e a restauração num banco temporário trouxe os dados; app recusou subir com `SECURE_COOKIES=false`.
+- [ ] Não validado: emissão de certificado real do Let's Encrypt (exige domínio público apontando para a VPS) e `scripts/deploy.sh` ponta a ponta (exige o repositório clonado na VPS com remoto). IPv6 com IP real do cliente depende de habilitar IPv6 no Docker (limitação documentada).

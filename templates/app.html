@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#102a43">
+  <title>FinCore</title>
+  <script src="/static/js/theme.js"></script>
+  {% for href in assets.styles %}<link rel="stylesheet" href="{{ href }}">
+  {% endfor %}{% for href in assets.preloads %}<link rel="modulepreload" href="{{ href }}">
+  {% endfor %}{% if assets.script %}<script type="module" src="{{ assets.script }}"></script>{% endif %}
+</head>
+<body class="app-body {{ body_class }}">
+  <script data-page="{{ element_id }}" type="application/json">{{ page_json|safe }}</script>
+  <div id="{{ element_id }}"></div>
+  <noscript><p class="container py-5">O FinCore precisa de JavaScript habilitado no navegador.</p></noscript>
+  {% if not assets.script %}<p class="container py-5" role="alert">Interface não compilada. Rode <code>npm --prefix frontend run build</code> e recarregue a página.</p>{% endif %}
+</body>
+</html>

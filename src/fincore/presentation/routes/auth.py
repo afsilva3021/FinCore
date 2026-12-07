@@ -22,6 +22,8 @@ from fincore.application.queries import (
     recent_transactions,
 )
 from fincore.application.reports import realized_totals
+from fincore.config.settings import settings
+from fincore.presentation.props import account_row, money, movement_row
 from fincore.presentation.web import (
     COOKIE_AUTH,
     COOKIE_CSRF,
@@ -31,18 +33,53 @@ from fincore.presentation.web import (
     _client_ip,
     _cookie_value,
     _csrf_cookie,
-    _csrf_from_auth,
     _current_user,
     _form_data,
-    _page,
+    _inertia,
     _redirect,
-    _response,
     _session_token,
     _set_cookie,
     _valid_csrf,
     csrf_serializer,
     login_required,
 )
+
+
+async def login_view(
+    request: Request, csrf: str, error: str | None = None, status: int = 200
+) -> Response:
+    return await _inertia(
+        request,
+        "Auth/Login",
+        {
+            "csrf": csrf,
+            "registration_open": settings.allow_registration,
+            "errors": {"form": error} if error else {},
+        },
+        status=status,
+        page_url="/login",
+    )
+
+
+async def register_view(
+    request: Request,
+    csrf: str,
+    error: str | None = None,
+    status: int = 200,
+    form: dict[str, str] | None = None,
+) -> Response:
+    return await _inertia(
+        request,
+        "Auth/Register",
+        {
+            "csrf": csrf,
+            "form": form or {},
+            "password_rules": PASSWORD_RULES_TEXT,
+            "errors": {"form": error} if error else {},
+        },
+        status=status,
+        page_url="/register",
+    )
 
 
 def register_web_routes(app: object) -> None:
@@ -55,7 +92,7 @@ def register_web_routes(app: object) -> None:
     @app.get("/login")
     async def login_page(request: Request) -> Response:
         csrf = secrets.token_urlsafe(24)
-        response = _response(_page("auth/login.html", csrf=csrf, error=None))
+        response = await login_view(request, csrf)
         _set_cookie(response, COOKIE_CSRF, csrf_serializer.dumps(csrf), CSRF_TTL_SECONDS)
         return response
 
@@ -68,14 +105,7 @@ def register_web_routes(app: object) -> None:
         except BadSignature, SignatureExpired:
             expected_csrf = None
         if expected_csrf is None or expected_csrf != form.get("csrf"):
-            return _response(
-                _page(
-                    "auth/login.html",
-                    csrf="",
-                    error="Atualize a página e tente novamente.",
-                ),
-                400,
-            )
+            return await login_view(request, "", "Atualize a página e tente novamente.", 400)
         result = await login_with_throttle(
             form.get("email", ""), form.get("password", ""), _client_ip(request)
         )
@@ -88,9 +118,7 @@ def register_web_routes(app: object) -> None:
                 status = 429
             else:
                 message, status = "E-mail ou senha inválidos.", 401
-            response = _response(
-                _page("auth/login.html", csrf=expected_csrf, error=message), status
-            )
+            response = await login_view(request, expected_csrf, message, status)
             _set_cookie(response, COOKIE_CSRF, csrf_cookie, CSRF_TTL_SECONDS)
             return response
         user, membership = result.session
@@ -102,21 +130,21 @@ def register_web_routes(app: object) -> None:
 
     @app.get("/register")
     async def register_page(request: Request) -> Response:
+        if not settings.allow_registration:
+            return _redirect("/login")
         csrf = secrets.token_urlsafe(24)
-        response = _response(
-            _page(
-                "auth/register.html",
-                csrf=csrf,
-                error=None,
-                form={},
-                password_rules=PASSWORD_RULES_TEXT,
-            )
-        )
+        response = await register_view(request, csrf)
         _set_cookie(response, COOKIE_CSRF, csrf_serializer.dumps(csrf), CSRF_TTL_SECONDS)
         return response
 
     @app.post("/register")
     async def register(request: Request) -> Response:
+        if not settings.allow_registration:
+            return Response(
+                status_code=403,
+                headers={"Content-Type": "text/plain; charset=utf-8"},
+                description="Cadastro público desativado.",
+            )
         form = _form_data(request)
         csrf_cookie = _cookie_value(request, COOKIE_CSRF)
         try:
@@ -124,16 +152,7 @@ def register_web_routes(app: object) -> None:
         except BadSignature, SignatureExpired:
             expected_csrf = None
         if expected_csrf is None or expected_csrf != form.get("csrf"):
-            return _response(
-                _page(
-                    "auth/register.html",
-                    csrf="",
-                    error="Atualize a página e tente novamente.",
-                    form={},
-                    password_rules=PASSWORD_RULES_TEXT,
-                ),
-                400,
-            )
+            return await register_view(request, "", "Atualize a página e tente novamente.", 400)
         full_name = form.get("full_name", "").strip()
         email = form.get("email", "").strip().lower()
         organization = form.get("organization", "").strip()
@@ -142,30 +161,21 @@ def register_web_routes(app: object) -> None:
         # Os campos preenchidos voltam ao formulário em caso de erro; as senhas, nunca.
         filled = {"full_name": full_name, "email": email, "organization": organization}
 
-        def register_error(message: str, status: int) -> Response:
-            response = _response(
-                _page(
-                    "auth/register.html",
-                    csrf=expected_csrf,
-                    error=message,
-                    form=filled,
-                    password_rules=PASSWORD_RULES_TEXT,
-                ),
-                status,
-            )
+        async def register_error(message: str, status: int) -> Response:
+            response = await register_view(request, expected_csrf, message, status, filled)
             _set_cookie(response, COOKIE_CSRF, csrf_cookie, CSRF_TTL_SECONDS)
             return response
 
         if not all((full_name, email, organization)):
-            return register_error("Preencha nome, organização e e-mail.", 400)
+            return await register_error("Preencha nome, organização e e-mail.", 400)
         if not secrets.compare_digest(password.encode(), password_confirm.encode()):
-            return register_error("A confirmação de senha não confere com a senha.", 400)
+            return await register_error("A confirmação de senha não confere com a senha.", 400)
         try:
             user = await register_user(full_name, email, password, organization)
         except ValueError as exc:
-            return register_error(str(exc), 400)
+            return await register_error(str(exc), 400)
         except IntegrityError:
-            return register_error("Este e-mail já está cadastrado.", 409)
+            return await register_error("Este e-mail já está cadastrado.", 409)
         membership = await first_active_membership(user)
         response = _redirect("/dashboard")
         session = _session_token(user, membership)
@@ -193,17 +203,20 @@ def register_web_routes(app: object) -> None:
         balances = await get_account_balances(organization)
         income, expenses = await realized_totals(organization)
         open_count = await open_transaction_count(organization)
-        return _response(
-            _page(
-                "dashboard.html",
-                name=user.full_name,
-                organization=organization,
-                csrf=_csrf_from_auth(request),
-                total_balance=sum((balance for _, balance in balances), Decimal("0.00")),
-                balances=balances,
-                income=income,
-                expenses=expenses,
-                open_count=open_count,
-                recent=await recent_transactions(organization, 5),
-            )
+        total = sum((balance for _, balance in balances), Decimal("0.00"))
+        return await _inertia(
+            request,
+            "Dashboard",
+            {
+                "total_balance": money(total),
+                "income": money(income),
+                "expenses": money(expenses),
+                "open_count": open_count,
+                "balances": [account_row(account, balance) for account, balance in balances],
+                "recent": [
+                    movement_row(item) for item in await recent_transactions(organization, 5)
+                ],
+            },
+            current=current,
+            organization=organization,
         )

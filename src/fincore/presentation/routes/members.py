@@ -16,12 +16,11 @@ from fincore.infrastructure.models import (
 )
 from fincore.presentation.web import (
     _current_user,
+    _forbidden,
     _form_data,
     _form_uuid,
-    _page,
     _redirect,
     _render_members,
-    _response,
     _valid_csrf,
 )
 
@@ -32,9 +31,7 @@ def register_member_routes(app: object) -> None:
         if current is None:
             return _redirect("/login")
         if not can_manage_members(current[1].role):
-            return _response(
-                _page("forbidden.html", message="Só proprietários gerenciam membros."), 403
-            )
+            return await _forbidden(request, current, "Só proprietários gerenciam membros.")
         return current
 
     @app.get("/members")
@@ -42,16 +39,9 @@ def register_member_routes(app: object) -> None:
         current = await _owner(request)
         if isinstance(current, Response):
             return current
-        user, membership = current
-        organization = await membership.organization
-        return _response(
-            await _render_members(
-                request,
-                user,
-                membership,
-                organization,
-                message=request.query_params.get("message", None),
-            )
+        organization = await current[1].organization
+        return await _render_members(
+            request, current, organization, message=request.query_params.get("message", None)
         )
 
     @app.post("/members")
@@ -59,11 +49,10 @@ def register_member_routes(app: object) -> None:
         current = await _owner(request)
         if isinstance(current, Response):
             return current
-        user, membership = current
         form = _form_data(request)
         if not _valid_csrf(request, form.get("csrf", "")):
             return _redirect("/members")
-        organization = await membership.organization
+        organization = await current[1].organization
         try:
             await add_member(
                 organization,
@@ -74,11 +63,8 @@ def register_member_routes(app: object) -> None:
             )
         except ValueError as exc:
             filled = {key: form.get(key, "") for key in ("full_name", "email", "role")}
-            return _response(
-                await _render_members(
-                    request, user, membership, organization, error=str(exc), form=filled
-                ),
-                400,
+            return await _render_members(
+                request, current, organization, error=str(exc), form=filled, status=400
             )
         return _redirect(f"/members?{urlencode({'message': 'Membro adicionado.'})}")
 
@@ -87,11 +73,10 @@ def register_member_routes(app: object) -> None:
         current = await _owner(request)
         if isinstance(current, Response):
             return current
-        user, membership = current
         form = _form_data(request)
         if not _valid_csrf(request, form.get("csrf", "")):
             return _redirect("/members")
-        organization = await membership.organization
+        organization = await current[1].organization
         try:
             target = _form_uuid(
                 {"id": request.path_params.get("membership_id", "")},
@@ -108,8 +93,5 @@ def register_member_routes(app: object) -> None:
             else:
                 raise ValueError("Ação inválida.")
         except ValueError as exc:
-            return _response(
-                await _render_members(request, user, membership, organization, error=str(exc)),
-                400,
-            )
+            return await _render_members(request, current, organization, error=str(exc), status=400)
         return _redirect(f"/members?{urlencode({'message': message})}")

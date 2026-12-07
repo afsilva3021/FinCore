@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from inertia_testing import inertia_page, inertia_props
 from robyn.testing import TestClient as RobynTestClient
 from tortoise import Tortoise
 
@@ -59,12 +60,15 @@ async def test_viewer_can_read_but_every_write_is_refused() -> None:
 
     page = await asyncio.to_thread(client.get, "/accounts", headers=headers)
     assert page.status_code == 200
-    assert "Perfil somente leitura" in page.text
-    assert "is-readonly" in page.text
+    auth = inertia_props(page)["auth"]
+    assert auth["can_write"] is False
+    assert auth["role_label"] == "Somente leitura"
+    assert 'class="app-body is-readonly"' in page.text
 
     body = f"csrf={token}&name=Bloqueada&account_type=cash&opening_balance=0"
     html = await asyncio.to_thread(client.post, "/accounts", headers=headers, body=body)
     assert html.status_code == 403
+    assert inertia_page(html)["component"] == "Forbidden"
     api = await asyncio.to_thread(
         client.post,
         "/api/v1/accounts",
@@ -92,6 +96,8 @@ async def test_finance_profile_writes_but_cannot_manage_members() -> None:
     assert created.status_code == 303
     members = await asyncio.to_thread(client.get, "/members", headers=headers)
     assert members.status_code == 403
+    assert inertia_props(members)["message"] == "Só proprietários gerenciam membros."
+    assert inertia_props(members)["auth"]["can_manage_members"] is False
 
 
 @pytest.mark.asyncio

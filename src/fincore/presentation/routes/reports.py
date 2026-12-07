@@ -13,10 +13,10 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, Tabl
 from robyn import Request, Response
 
 from fincore.application.reports import transaction_report
+from fincore.presentation.props import money, movement_row
 from fincore.presentation.web import (
     CurrentUser,
-    _csrf_from_auth,
-    _page,
+    _inertia,
     _response,
     login_required,
 )
@@ -37,39 +37,34 @@ def register_report_routes(app: object) -> None:
     @app.get("/reports")
     @login_required
     async def reports_page(request: Request, current: CurrentUser) -> Response:
-        user, membership = current
-        organization = await membership.organization
+        organization = await current[1].organization
+        error = None
         try:
             start, end = report_dates(request)
             movements, income, expenses = await transaction_report(organization, start, end)
         except ValueError as exc:
-            return _response(
-                _page(
-                    "finance/reports.html",
-                    name=user.full_name,
-                    organization=organization,
-                    csrf=_csrf_from_auth(request),
-                    error=str(exc),
-                    start=date.today().replace(day=1).isoformat(),
-                    end=date.today().isoformat(),
-                    movements=[],
-                    income=Decimal("0"),
-                    expenses=Decimal("0"),
-                )
-            )
-        return _response(
-            _page(
-                "finance/reports.html",
-                name=user.full_name,
-                organization=organization,
-                csrf=_csrf_from_auth(request),
-                error=None,
-                start=start.isoformat(),
-                end=end.isoformat(),
-                movements=movements,
-                income=income,
-                expenses=expenses,
-            )
+            error = str(exc)
+            start, end = date.today().replace(day=1), date.today()
+            movements, income, expenses = [], Decimal("0"), Decimal("0")
+        rows = []
+        for item in movements:
+            row = movement_row(item)
+            row["category_name"] = item.category.name if item.category_id else ""
+            rows.append(row)
+        return await _inertia(
+            request,
+            "Reports",
+            {
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "movements": rows,
+                "income": money(income),
+                "expenses": money(expenses),
+                "result": money(income - expenses),
+                "errors": {"form": error} if error else {},
+            },
+            current=current,
+            organization=organization,
         )
 
     @app.get("/reports.csv")

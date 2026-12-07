@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from inertia_testing import inertia_page, inertia_props
 from robyn.testing import TestClient as RobynTestClient
 from tortoise import Tortoise
 
@@ -53,9 +54,13 @@ async def test_registration_requires_matching_confirmation_and_keeps_typed_field
     response = await _submit(**_fields(email, "Cavalo-Bateria-42", "Cavalo-Bateria-43"))
 
     assert response.status_code == 400
-    assert "A confirmação de senha não confere com a senha." in response.text
-    assert f'value="{email}"' in response.text
-    assert 'value="Org Cadastro"' in response.text
+    props = inertia_props(response)
+    assert props["errors"] == {"form": "A confirmação de senha não confere com a senha."}
+    assert props["form"] == {
+        "full_name": "Pessoa Cadastro",
+        "email": email,
+        "organization": "Org Cadastro",
+    }
     assert "Cavalo-Bateria-4" not in response.text
     assert not await User.exists(email=email)
 
@@ -66,7 +71,7 @@ async def test_registration_rejects_weak_password_on_the_server() -> None:
     response = await _submit(**_fields(email, "senhafracademais", "senhafracademais"))
 
     assert response.status_code == 400
-    assert "3 destes tipos" in response.text
+    assert "3 destes tipos" in inertia_props(response)["errors"]["form"]
     assert not await User.exists(email=email)
 
 
@@ -84,5 +89,5 @@ def test_registration_page_asks_for_password_confirmation() -> None:
     page = RobynTestClient(app).get("/register")
 
     assert page.status_code == 200
-    assert 'name="password_confirm"' in page.text
-    assert "pelo menos 3 destes tipos" in page.text
+    assert inertia_page(page)["component"] == "Auth/Register"
+    assert "pelo menos 3 destes tipos" in inertia_props(page)["password_rules"]

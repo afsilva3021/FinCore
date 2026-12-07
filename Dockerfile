@@ -3,6 +3,14 @@
 
 FROM ghcr.io/astral-sh/uv:0.11.32 AS uv
 
+# Interface React + Inertia compilada pelo Vite; só o resultado (static/build) vai para a imagem.
+FROM node:24-slim AS frontend
+WORKDIR /app/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+COPY frontend ./
+RUN npm run build
+
 FROM python:3.14-slim AS build
 COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 \
@@ -29,6 +37,7 @@ WORKDIR /app
 COPY --from=build /app /app
 COPY templates ./templates
 COPY static ./static
+COPY --from=frontend /app/static/build ./static/build
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \

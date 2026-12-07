@@ -4,12 +4,13 @@ import json
 import logging
 from pathlib import Path
 
-from robyn import Response, Robyn
+from robyn import Request, Response, Robyn
 from tortoise import Tortoise
 
 from fincore.config.database import TORTOISE_ORM
 from fincore.config.settings import settings, startup_problems
 from fincore.presentation.health import database_is_ready
+from fincore.presentation.inertia import version_conflict
 from fincore.presentation.routes import (
     register_accounting_routes,
     register_api_routes,
@@ -34,7 +35,13 @@ app = Robyn(__file__)
 app.serve_directory(route="/static", directory_path=str(Path(__file__).parents[2] / "static"))
 
 
-app.before_request()(enforce_write_permission)
+@app.before_request()
+async def before_request(request: Request) -> Request | Response:
+    # Assets novos publicados: o cliente Inertia recarrega a página inteira (409).
+    conflict = version_conflict(request)
+    if conflict is not None:
+        return conflict
+    return await enforce_write_permission(request)
 
 
 @app.after_request()

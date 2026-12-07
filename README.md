@@ -1,6 +1,6 @@
 # FinCore
 
-FinCore é uma aplicação web financeira e contábil completa em português (pt-BR). A interface usa páginas HTML renderizadas no servidor, Bootstrap, CSS e JavaScript. O backend atual é Python + Robyn + Tortoise ORM e PostgreSQL. A API JSON versionada complementa as páginas; não substitui a interface.
+FinCore é uma aplicação web financeira e contábil completa em português (pt-BR). A interface é feita em React com [Inertia.js](https://inertiajs.com/) e Bootstrap: o Robyn continua dono das rotas, da sessão, do CSRF e das regras, e entrega a cada página um componente React com seus dados (props), sem uma API separada para a interface. O backend é Python + Robyn + Tortoise ORM e PostgreSQL. A API JSON versionada (`/api/v1`) atende integrações; não substitui a interface.
 
 Este README serve como visão de produto e guia reproduzível para desenvolvedores e agentes de código. Leia também [AGENTS.md](AGENTS.md), que define invariantes e o fluxo obrigatório de implementação, e `docs/`, que contém contratos e decisões detalhados.
 
@@ -31,6 +31,15 @@ Este README serve como visão de produto e guia reproduzível para desenvolvedor
 As telas usam a organização fictícia criada por `fincore-seed-demo`.
 </details>
 
+### Como a interface funciona (Inertia + React)
+
+1. Primeira visita: o Robyn responde HTML com `templates/app.html`, que carrega o bundle do Vite e traz o objeto da página (`component`, `props`, `url`, `version`) num `<script type="application/json">`.
+2. Cliques em links e envios de formulário: o cliente Inertia faz a requisição com `X-Inertia: true` e o Robyn devolve só o JSON da próxima página; o React troca o componente sem recarregar.
+3. Escritas continuam `POST` com sessão e CSRF. Sucesso → `303` para a listagem; erro de regra → mesma página com `props.errors.form` e status 400, mantendo o formulário preenchido.
+4. Assets novos publicados (versão do manifesto diferente) → `409` com `X-Inertia-Location`, e o navegador recarrega a página inteira.
+
+O protocolo foi implementado em `src/fincore/presentation/inertia.py` porque não existe adaptador oficial para Robyn; a decisão está em [docs/decisions.md](docs/decisions.md).
+
 ### Por que Robyn?
 
 O Robyn é um framework web Python com servidor em Rust, assíncrono e com poucas camadas. Foi escolhido para estudar como montar sessão, CSRF, autorização, middleware e paginação sem a "mágica" de um framework completo — o que fica visível em `presentation/web.py` — mantendo desempenho alto. O custo é um ecossistema menor que o de FastAPI ou Django; por isso a especificação OpenAPI é escrita à mão em `docs/openapi.yaml`.
@@ -53,6 +62,8 @@ Registro resumido do que mudou; o detalhe validado fica em [docs/progress.md](do
 
 | Data | Mudança |
 |---|---|
+| 2026-12-07 | **Pronto para VPS:** `compose.prod.yaml` com Caddy (HTTPS automático do Let's Encrypt, HTTP→HTTPS, compressão, cache longo dos assets) e logs rotacionados; `APP_ENV=production` recusa subir sem HTTPS, proxy confiável ou com senhas de exemplo; `TRUSTED_PROXIES` aceita CIDR; cadastro público desligável (`ALLOW_REGISTRATION`, fechado em produção) com o comando `fincore-create-owner`; `scripts/init-production-env.py`, `scripts/backup.sh` (dump verificado + retenção) e `scripts/deploy.sh`. Guia em [docs/deploy.md](docs/deploy.md). Testes de integração da migração para React executados: 165 passaram. |
+| 2026-12-06 | Interface migrada de templates Jinja + JavaScript avulso para **React 19 + Inertia.js** sobre o Robyn (adaptador próprio em `presentation/inertia.py`, páginas em `frontend/src/pages/`, build com Vite em `static/build`). Rotas, sessão, CSRF (agora também pelo cabeçalho `X-CSRF-Token`), perfis e regras não mudaram; dinheiro continua `Decimal` no servidor e texto decimal nas props. Bootstrap e Font Awesome passam a vir do bundle, sem CDN, e a CSP perdeu as origens `cdn.jsdelivr.net` e `cdnjs`. Node.js passa a ser pré-requisito de build. Melhoria: a paginação de títulos preserva busca e período. |
 | 2026-11-06 | Sugestão de categoria por aprendizado com o histórico (Naive Bayes, sem serviço externo), comando `fincore-seed-demo`, screenshots no README e ações de escrita escondidas para o perfil somente leitura. Correção: o painel "Saldos por conta" da visão geral sempre dizia "Nenhuma conta cadastrada" (a rota não enviava os saldos ao template); o perfil exibia "Administrador" fixo. |
 | 2026-11-06 | API JSON de títulos (`/api/v1/titles`: listar, detalhar, cadastrar com parcelas, baixar, cancelar) com idempotência por `operation_key` e especificação OpenAPI em `docs/openapi.yaml`. Correção: reenvio de baixa com chave de outra organização agora é conflito `409` em vez de devolver a baixa alheia. Migration `0018`. |
 | 2026-11-06 | Arquitetura: `web.py` (2.600 linhas) dividido em `presentation/routes/` por área; decorators `login_required`/`api_login_required` no lugar de 43 blocos repetidos; todas as consultas das rotas movidas para `application/queries.py` (inclusive o N+1 restante da conciliação); testes de arquitetura. |
@@ -74,12 +85,12 @@ Registro resumido do que mudou; o detalhe validado fica em [docs/progress.md](do
 | Camada | Tecnologia / localização |
 |---|---|
 | Runtime e dependências | Python 3.14, `uv`, `pyproject.toml`, `uv.lock` |
-| HTTP e páginas | Robyn, rotas em `src/fincore/presentation/`, templates Jinja em `templates/` |
-| Interface | Bootstrap 5, HTML, CSS em `static/css/`, JavaScript em `static/js/` |
+| HTTP e páginas | Robyn, rotas em `src/fincore/presentation/routes/`; adaptador Inertia em `presentation/inertia.py` e template raiz `templates/app.html` |
+| Interface | React 19 + `@inertiajs/react`, Bootstrap 5 e Font Awesome via npm, código em `frontend/src/`, build com Vite para `static/build/` |
 | Aplicação | Casos de uso em `src/fincore/application/` |
 | Persistência | PostgreSQL 16, Tortoise ORM e migrations em `src/fincore/infrastructure/` |
 | Execução | Docker Compose com containers separados para aplicação, migrations e banco; `uv run fincore` para desenvolvimento |
-| Qualidade | pytest, httpx, Ruff |
+| Qualidade | pytest, httpx, Ruff; `node --test` para o front-end (funções e renderização de todas as páginas) |
 
 É um **monólito modular em camadas**, com casos de uso no estilo *Transaction Script* e persistência *Active Record* via Tortoise ORM. As dependências seguem uma direção só:
 
@@ -91,7 +102,7 @@ presentation/routes  →  application (casos de uso + queries)  →  domain (reg
 
 - **`domain/`** guarda as regras financeiras puras (dinheiro, parcelas, baixas, estados de título, partidas dobradas) e não importa Robyn, Tortoise nem outras camadas, então é testado em milissegundos sem banco.
 - **`application/`** busca os dados, aplica as regras do domínio dentro de transações e grava; `application/queries.py` concentra as leituras usadas pelas telas.
-- **`presentation/`** só traduz HTTP: lê formulários/JSON, chama a aplicação e renderiza. Rotas não consultam o ORM diretamente.
+- **`presentation/`** só traduz HTTP: lê formulários/JSON, chama a aplicação e responde com uma página Inertia (componente React + props serializadas em `presentation/props.py`). Rotas não consultam o ORM diretamente.
 - `tests/unit/test_architecture.py` verifica essas duas regras no código-fonte e falha se alguém as quebrar.
 
 Por que não Clean Architecture completa: com um ORM Active Record, separar entidades de domínio dos models exigiria duplicar cada entidade e um mapeador entre elas. A escolha foi isolar o que mais ganha com isso — as regras financeiras — e manter o resto simples. O arquivo de inicialização é `src/fincore/app.py`; não existe `app.py` na raiz. A aplicação web usa sessão assinada e cookies; formulários de alteração validam CSRF. Senhas são protegidas com Argon2id. Consultas financeiras são limitadas à organização da sessão.
@@ -194,6 +205,7 @@ As regras contábeis, estados e invariantes estão detalhados em [docs/accountin
 - Git.
 - Docker Engine/Desktop com Docker Compose v2.
 - Python 3.14 e `uv` (ou instale `uv` pelo método oficial da sua plataforma).
+- Node.js 22.12+ (recomendado 24 LTS) e npm, só para compilar a interface fora do Docker. A imagem Docker compila a interface sozinha.
 - Porta `8080` livre. A porta `5433` só é usada no modo de desenvolvimento (`compose.dev.yaml`); o banco de teste usa `5434`.
 
 ### Opção A — tudo em containers (aplicação separada do banco)
@@ -244,11 +256,15 @@ docker compose stop app
 
 ```bash
 uv sync
+npm --prefix frontend ci
+npm --prefix frontend run build
 cp .env.example .env
 docker compose -f compose.yaml -f compose.dev.yaml up -d db
 uv run tortoise -c fincore.config.database.TORTOISE_ORM migrate
 uv run fincore
 ```
+
+Para trabalhar na interface, deixe `npm --prefix frontend run dev` rodando em outro terminal: ele recompila `static/build` a cada alteração em `frontend/src/` (com source maps) e basta recarregar o navegador. Não há servidor de HMR do Vite porque a CSP não permite scripts de outra origem. Sem build, as páginas mostram o aviso "Interface não compilada".
 
 Nesse modo a aplicação conecta como o usuário dono e escuta só em `127.0.0.1`, por isso aceita o `AUTH_SECRET` padrão. Não use `compose.dev.yaml` em produção.
 
@@ -303,20 +319,29 @@ docker compose run --rm app fincore-backfill-accounting
 | `DATABASE_URL` | ausente | Se definida, substitui os campos PostgreSQL |
 | `AUTH_SECRET` | chave de desenvolvimento | Assinatura de sessão; obrigatório trocar (32+ caracteres) quando a aplicação escuta fora de `127.0.0.1` |
 | `SECURE_COOKIES` | `false` | Ativar `true` atrás de HTTPS (também liga o HSTS) |
-| `TRUSTED_PROXIES` | vazio | IPs de proxies reversos confiáveis, separados por vírgula; só deles o `X-Forwarded-For` é aceito para o limite de login por IP |
+| `TRUSTED_PROXIES` | vazio | IPs ou faixas CIDR de proxies reversos confiáveis, separados por vírgula; só deles o `X-Forwarded-For` é aceito para o limite de login por IP |
+| `APP_ENV` | `development` | `production` faz a aplicação recusar subir sem `SECURE_COOKIES=true`, sem `TRUSTED_PROXIES`, com `AUTH_SECRET` fraco ou senhas do `.env.example` |
+| `ALLOW_REGISTRATION` | `true` | Cadastro público de organizações em `/register`; em produção fica `false` e o proprietário é criado com `fincore-create-owner` |
+| `DOMAIN` / `ACME_EMAIL` | ausente | Só produção (`compose.prod.yaml`): domínio do certificado HTTPS e e-mail do Let's Encrypt |
 
 O Compose de teste tem credenciais fixas exclusivamente locais em `compose.yaml`, porta 5434 e volume `pgtestdata`. Nunca reutilize esses valores em produção.
 
-### Antes de ir para produção
+### Produção em VPS
 
-O Compose já separa aplicação e banco e usa padrões seguros, mas produção exige mais alguns passos:
+O roteiro completo está em **[docs/deploy.md](docs/deploy.md)**. Resumo:
 
-- [ ] **HTTPS na frente da aplicação:** um proxy reverso (Caddy, Nginx, Traefik ou o balanceador do provedor) termina o TLS e encaminha para o container `app`. Não exponha a porta 8080 diretamente na internet.
-- [ ] `SECURE_COOKIES=true` (cookies só trafegam por HTTPS).
-- [ ] Segredos fortes e únicos para `POSTGRES_PASSWORD`, `APP_DB_PASSWORD` e `AUTH_SECRET`, guardados num cofre de segredos (não em arquivo versionado). Trocar o `AUTH_SECRET` derruba todas as sessões ativas.
-- [ ] Backup automatizado e testado do volume/banco (`pg_dump` agendado ou backup do serviço gerenciado) antes de qualquer migration.
-- [ ] Se usar banco gerenciado (RDS, Cloud SQL etc.), remova o serviço `db` e aponte `POSTGRES_HOST` para ele; mantenha os dois usuários (dono para migrations, restrito para o app) e exija TLS na conexão.
-- [ ] Pendências de segurança da aplicação listadas em [docs/progress.md](docs/progress.md): checagem de perfil (`Membership.role`). Configure `TRUSTED_PROXIES` com o IP do proxy reverso.
+```bash
+python3 scripts/init-production-env.py --domain financeiro.suaempresa.com.br --email ti@suaempresa.com.br
+docker compose up -d --build --wait          # Caddy + app + migrate + db, com HTTPS automático
+docker compose exec app fincore-create-owner # primeiro proprietário (cadastro público fechado)
+./scripts/backup.sh                          # agende no cron e copie para fora da VPS
+./scripts/deploy.sh                          # atualizações: backup, pull, build, migrate, health
+```
+
+- `compose.prod.yaml` coloca o Caddy (portas 80/443) na frente do app, remove a porta 8080 do host, liga `APP_ENV=production`, `SECURE_COOKIES=true`, `TRUSTED_PROXIES` com o IP fixo do Caddy e rotação de logs.
+- Com `APP_ENV=production` a aplicação recusa iniciar com configuração insegura (sem HTTPS, sem proxy confiável, `AUTH_SECRET` fraco ou senhas de exemplo).
+- Banco gerenciado (RDS, Cloud SQL etc.): remova o serviço `db`, aponte `POSTGRES_HOST` para ele, mantenha os dois usuários (dono para migrations, restrito para o app) e exija TLS.
+- Não há alta disponibilidade, envio de e-mail nem recuperação de senha; veja as limitações em `docs/deploy.md`.
 
 ### Banco de teste e testes
 
@@ -335,7 +360,8 @@ Checagens de qualidade:
 ```bash
 uv run ruff check .
 uv run ruff format --check .
-node --check static/js/app.js
+npm --prefix frontend test        # funções de dinheiro/máscaras e renderização de todas as páginas
+npm --prefix frontend run build
 ```
 
 ## Migrations e preservação dos dados
@@ -358,14 +384,24 @@ src/fincore/
   infrastructure/                 modelos Tortoise e migrations versionadas
   infrastructure/db_roles.py     usuário restrito do banco usado pelo container app
   application/queries.py         consultas de leitura usadas pelas telas e pela API
-  presentation/web.py            sessão, CSRF, templates, paginação e decorators de login
+  presentation/web.py            sessão, CSRF, props compartilhadas, paginação e decorators de login
+  presentation/inertia.py        protocolo Inertia (HTML inicial, JSON, versão de assets, partial reload)
+  presentation/props.py          serialização de entidades em props (dinheiro como texto decimal)
   presentation/routes/           rotas HTTP, um arquivo por área (finance, accounting, api...)
-templates/                        templates Jinja/Bootstrap por módulo
-static/css/                       tema claro/escuro e estilos de interface
-static/js/                        drawer, confirmações modais e interações
+templates/app.html                template raiz do Inertia (único template Jinja)
+frontend/src/pages/               páginas React, uma por componente Inertia (Accounts, Titles...)
+frontend/src/components/          layout, drawer, modal de confirmação, paginação, formulários
+frontend/src/lib/                 dinheiro, datas, máscaras, CSRF e rótulos em pt-BR
+frontend/src/styles/              tema claro/escuro e estilos da interface
+frontend/tests/                   testes node:test (funções e renderização das páginas)
+static/js/theme.js                aplica o tema salvo antes da pintura
+static/build/                     saída do Vite (gerada; fora do Git)
 Dockerfile                        imagem da aplicação (sem root, só leitura)
 compose.yaml                      app, migrate, db (rede interna) e db-test
 compose.dev.yaml                  só dev: publica o banco em 127.0.0.1:5433
+compose.prod.yaml                 produção: Caddy com HTTPS, APP_ENV=production, logs rotacionados
+deploy/Caddyfile                  proxy HTTPS (certificado automático, cache de assets)
+scripts/                          init-production-env.py, backup.sh e deploy.sh da VPS
 docs/                             requisitos, contratos, contabilidade e decisões
 tests/unit/                       regras de domínio sem banco e testes de arquitetura
 tests/integration/                persistência PostgreSQL e fluxos HTTP

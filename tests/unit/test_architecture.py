@@ -35,11 +35,7 @@ def test_domain_does_not_depend_on_framework_orm_or_other_layers(path: Path) -> 
     ]
 
 
-@pytest.mark.parametrize(
-    "path",
-    [SRC / "presentation" / "web.py", *_modules("presentation/routes")],
-    ids=lambda path: path.name,
-)
+@pytest.mark.parametrize("path", _modules("presentation"), ids=lambda path: path.name)
 def test_presentation_does_not_query_the_orm_directly(path: Path) -> None:
     models = {
         node.name

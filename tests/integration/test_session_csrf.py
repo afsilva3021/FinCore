@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from inertia_testing import inertia_props
 from robyn.testing import TestClient as RobynTestClient
 from tortoise import Tortoise
 
@@ -62,7 +63,7 @@ async def test_forms_keep_working_after_the_first_hour_of_session(monkeypatch) -
     client = RobynTestClient(app)
     page = await asyncio.to_thread(client.get, "/accounts", headers=headers)
     assert page.status_code == 200
-    assert f'name="csrf" value="{token}"' in page.text
+    assert inertia_props(page)["csrf"] == token
 
     body = f"csrf={token}&name=Caixa+{suffix[:8]}&account_type=cash&opening_balance=0"
     created = await asyncio.to_thread(

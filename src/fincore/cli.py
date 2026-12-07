@@ -1,6 +1,8 @@
 """Comandos operacionais do FinCore."""
 
 import asyncio
+import getpass
+import sys
 
 from tortoise import Tortoise
 
@@ -57,3 +59,39 @@ def seed_demo_main() -> None:
         raise SystemExit(str(exc)) from None
     print(f"Organização fictícia criada. Login: {email} / {DEMO_PASSWORD}")
     print(f"Perfil somente leitura: {VIEWER_EMAIL} / {DEMO_PASSWORD}")
+
+
+async def _create_owner(full_name: str, email: str, password: str, organization: str) -> None:
+    from tortoise.exceptions import IntegrityError
+
+    from fincore.application.identity import register_user
+
+    await Tortoise.init(config=TORTOISE_ORM, _enable_global_fallback=True)
+    try:
+        await register_user(full_name, email, password, organization)
+    except IntegrityError:
+        raise ValueError("Este e-mail já está cadastrado.") from None
+    finally:
+        await Tortoise.close_connections()
+
+
+def create_owner_main() -> None:
+    """Cria uma organização e seu proprietário pelo terminal (cadastro público desligado).
+
+    A senha é lida sem eco e nunca aparece em argumentos, variáveis ou logs.
+    """
+    if not sys.stdin.isatty():
+        raise SystemExit(
+            "Rode em um terminal interativo: docker compose exec app fincore-create-owner"
+        )
+    full_name = input("Nome completo: ").strip()
+    email = input("E-mail: ").strip().lower()
+    organization = input("Organização: ").strip()
+    password = getpass.getpass("Senha: ")
+    if getpass.getpass("Confirme a senha: ") != password:
+        raise SystemExit("A confirmação de senha não confere.")
+    try:
+        asyncio.run(_create_owner(full_name, email, password, organization))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    print(f"Proprietário {email} criado. Entre pela página /login.")

@@ -8,3 +8,6 @@ htmlcov/
 *.py[cod]
 dist/
 build/
+frontend/node_modules/
+static/build/
+backups/

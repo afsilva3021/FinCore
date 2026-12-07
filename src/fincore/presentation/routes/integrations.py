@@ -5,18 +5,14 @@ from robyn import Request, Response
 from fincore.application.finance import (
     parse_money,
 )
-from fincore.application.simulated_integrations import simulate_adapter
-from fincore.infrastructure.models import (
-    Organization,
-    User,
-)
+from fincore.application.simulated_integrations import SimulationResult, simulate_adapter
+from fincore.infrastructure.models import Organization
+from fincore.presentation.props import money
 from fincore.presentation.web import (
     CurrentUser,
-    _csrf_from_auth,
     _form_data,
-    _page,
+    _inertia,
     _redirect,
-    _response,
     _valid_csrf,
     login_required,
 )
@@ -25,24 +21,40 @@ from fincore.presentation.web import (
 def register_demo_integration_routes(app: object) -> None:
     async def render_demo(
         request: Request,
-        user: User,
+        current: CurrentUser,
         organization: Organization,
-        result: object | None = None,
+        result: SimulationResult | None = None,
         error: str | None = None,
-    ) -> str:
-        return _page(
-            "finance/integrations.html",
-            name=user.full_name,
+        *,
+        status: int = 200,
+    ) -> Response:
+        return await _inertia(
+            request,
+            "Integrations",
+            {
+                "result": (
+                    {
+                        "adapter": result.adapter,
+                        "status": result.status,
+                        "message": result.message,
+                        "reference": result.reference,
+                        "amount": money(result.amount) if result.amount is not None else None,
+                    }
+                    if result
+                    else None
+                ),
+                "errors": {"form": error} if error else {},
+            },
+            current=current,
             organization=organization,
-            csrf=_csrf_from_auth(request),
-            result=result,
-            error=error,
+            status=status,
+            page_url="/integrations",
         )
 
     @app.get("/integrations")
     @login_required
     async def integrations_page(request: Request, current: CurrentUser) -> Response:
-        return _response(await render_demo(request, current[0], await current[1].organization))
+        return await render_demo(request, current, await current[1].organization)
 
     @app.post("/integrations/simulate")
     @login_required
@@ -56,7 +68,5 @@ def register_demo_integration_routes(app: object) -> None:
             amount = parse_money(form["amount"]) if form.get("amount") else None
             result = simulate_adapter(adapter, amount)
         except (ValueError, KeyError) as exc:
-            return _response(
-                await render_demo(request, current[0], organization, error=str(exc)), 400
-            )
-        return _response(await render_demo(request, current[0], organization, result=result))
+            return await render_demo(request, current, organization, error=str(exc), status=400)
+        return await render_demo(request, current, organization, result=result)

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from inertia_testing import inertia_props
 from robyn.testing import TestClient as RobynTestClient
 from tortoise import Tortoise
 from tortoise.exceptions import IntegrityError, OperationalError
@@ -97,16 +98,21 @@ async def test_transactions_page_paginates_instead_of_hiding_older_records() -> 
     client = RobynTestClient(app)
 
     first = await asyncio.to_thread(client.get, "/transactions", headers=headers)
-    assert "Movimento 000" in first.text and "Movimento 049" in first.text
-    assert "Movimento 050" not in first.text
-    assert 'href="?page=2"' in first.text
+    first_props = inertia_props(first)
+    first_names = [item["description"] for item in first_props["transactions"]]
+    assert len(first_names) == 50
+    assert "Movimento 000" in first_names and "Movimento 049" in first_names
+    assert "Movimento 050" not in first_names
+    assert first_props["pagination"] == {"number": 1, "previous_url": None, "next_url": "?page=2"}
 
     second = await asyncio.to_thread(
         client.get, "/transactions", headers=headers, query_params={"page": "2"}
     )
-    assert "Movimento 054" in second.text and "Movimento 050" in second.text
-    assert "Movimento 049" not in second.text
-    assert 'href="?page=1"' in second.text and 'href="?page=3"' not in second.text
+    second_props = inertia_props(second)
+    second_names = [item["description"] for item in second_props["transactions"]]
+    assert "Movimento 054" in second_names and "Movimento 050" in second_names
+    assert "Movimento 049" not in second_names
+    assert second_props["pagination"] == {"number": 2, "previous_url": "?page=1", "next_url": None}
 
     weird = await asyncio.to_thread(
         client.get, "/transactions", headers=headers, query_params={"page": "abc"}
@@ -125,6 +131,9 @@ async def test_dashboard_lists_balances_per_account() -> None:
         RobynTestClient(app).get, "/dashboard", headers={"cookie": f"{COOKIE_AUTH}={session}"}
     )
     assert page.status_code == 200
-    assert "Nenhuma conta cadastrada" not in page.text
-    assert "R$ 125,50" in page.text
-    assert "Proprietário" in page.text and "Administrador" not in page.text
+    props = inertia_props(page)
+    assert [(item["id"], item["balance"]) for item in props["balances"]] == [
+        (str(account.id), "125.50")
+    ]
+    assert props["total_balance"] == "125.50"
+    assert props["auth"]["role_label"] == "Proprietário"

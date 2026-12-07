@@ -15,7 +15,7 @@ Leia o `README.md` e os arquivos em `docs/` antes de trabalhar. O README atual l
 - **Servidor HTTP / framework:** Robyn.
 - **Banco de dados:** PostgreSQL via Docker Compose.
 - **ORM:** Tortoise ORM, com solução de migrations compatível com as versões **efetivamente instaladas**. Verificar os comandos disponíveis antes de documentá-los ou executá-los.
-- **Interface:** HTML, CSS, JavaScript e Bootstrap, com templates renderizados no servidor quando adequado. Não introduzir React, Vue, Django, FastAPI, Flask ou outros frameworks sem justificativa aprovada.
+- **Interface:** React + Inertia.js (aprovado em 2026-12-06) sobre o Robyn, com Bootstrap e CSS próprios; build com Vite e npm (`frontend/package-lock.json`). O Robyn continua dono de rotas, sessão, CSRF, autorização e regras; o React só recebe props. Não introduzir Vue, Next.js, Django, FastAPI, Flask, SPA com API própria para a interface ou outros frameworks sem justificativa aprovada.
 - **Testes:** pytest e httpx; testes de persistência usam PostgreSQL de teste isolado.
 - **Qualidade:** tipagem Python, lint/format configurados e CI, preferencialmente com Ruff.
 
@@ -37,13 +37,14 @@ FinCore/
 ├── src/
 │   └── fincore/
 │       ├── app.py              # inicialização Robyn e registro de rotas
-│       ├── presentation/     # rotas Robyn, validação HTTP, views/templates
+│       ├── presentation/     # rotas Robyn, validação HTTP, adaptador Inertia e props
 │       ├── application/      # casos de uso, DTOs, interfaces e transações
 │       ├── domain/           # regras, entidades e valores financeiros
 │       ├── infrastructure/   # ORM, repositórios, adapters externos
 │       └── config/           # configurações e inicialização
-├── templates/
-├── static/
+├── frontend/               # React + Inertia (src/pages, src/components, src/lib), Vite, testes node:test
+├── templates/app.html      # template raiz do Inertia
+├── static/                 # theme.js e static/build (saída do Vite, fora do Git)
 ├── tests/
 │   ├── unit/
 │   ├── integration/
@@ -170,7 +171,7 @@ https://github.com/firefly-iii/firefly-iii
 - Erros com formato consistente e sem revelar stack traces ou segredos ao cliente.
 - Interface responsiva em pt-BR, com acessibilidade básica, estados de carregamento e mensagens de erro claras.
 - Não expor funcionalidades como prontas na interface quando forem apenas simuladas; sinalizar claramente o ambiente de demonstração.
-- A interface atual é renderizada no servidor com Robyn/Jinja/Bootstrap. Formulários seguem sessão e CSRF; mensagens de confirmação usam modal da interface, não `alert()`/`confirm()` nativos do JavaScript.
+- A interface é React + Inertia.js: cada rota HTML chama `_inertia(request, "Componente", props)` (`presentation/web.py`) e a página correspondente fica em `frontend/src/pages/<Componente>.jsx`. Props são dados simples serializados em `presentation/props.py`: dinheiro como texto decimal (`"1500.00"`, nunca `float`), datas ISO. Erros de regra voltam em `props.errors.form` com status 4xx; sucesso redireciona com 303. Formulários seguem sessão e CSRF (campo `csrf` ou cabeçalho `X-CSRF-Token`, enviado automaticamente pelo cliente); mensagens de confirmação usam o modal `useConfirm()`, não `alert()`/`confirm()` nativos. A CSP não permite scripts/estilos inline nem CDN: dependências de front-end entram pelo npm e pelo bundle. Mudanças de página exigem `npm --prefix frontend test` e `npm --prefix frontend run build`.
 - Páginas atuais incluem: `/login`, `/register`, `/dashboard`, `/accounts`, `/categories`, `/transactions`, `/payables`, `/receivables`, `/accounting`, `/reconciliation`, `/reports`, `/integrations` e `/members`. Verifique `docs/api.md` para métodos e limites completos.
 - Títulos têm páginas HTML (`/payables`, `/receivables`, `/titles/...`) e API JSON (`/api/v1/titles`). Mudanças na API de títulos atualizam `docs/openapi.yaml` e devem continuar passando no `openapi-spec-validator`.
 
@@ -179,7 +180,7 @@ https://github.com/firefly-iii/firefly-iii
 - Armazenar senhas com algoritmo de hash apropriado, nunca em texto puro.
 - Autenticação segura, autorização em **cada** ação e proteção contra acesso a dados de outros usuários/organizações.
 - Proteção contra CSRF quando usar autenticação por cookie; cookies seguros, `HttpOnly` e `SameSite` conforme o fluxo.
-- Validação server-side, queries parametrizadas pelo ORM e cuidados com XSS em templates.
+- Validação server-side, queries parametrizadas pelo ORM e cuidados com XSS: não usar `dangerouslySetInnerHTML`; o JSON da página inicial é escapado por `inertia._json_for_script`.
 - Segredos somente via variáveis de ambiente; `.env` ignorado pelo Git, `.env.example` sem valores reais.
 - Logs estruturados sem dados bancários sensíveis, tokens, senhas ou chaves.
 - Para webhooks: assinatura/autenticidade, proteção contra replay, idempotência e tratamento de falhas.
@@ -195,6 +196,7 @@ https://github.com/firefly-iii/firefly-iii
 - Manter ambiente de teste isolado do desenvolvimento; testes não devem apagar dados reais.
 - Incluir seed **apenas para desenvolvimento**, com dados fictícios claramente sinalizados.
 - Para setup local reproduzível siga a seção de instalação do README. `docker compose up -d --build` sobe aplicação, migrations e banco em containers separados (banco só na rede interna); `docker compose -f compose.yaml -f compose.dev.yaml up -d db` publica o PostgreSQL de desenvolvimento em `127.0.0.1:5433` para rodar a aplicação fora do Docker; `docker compose --profile test up -d db-test` inicia banco de teste separado em `127.0.0.1:5434`.
+- Produção em VPS: `compose.prod.yaml` (Caddy com HTTPS, `APP_ENV=production`, cadastro público fechado) e `scripts/` (env, backup, deploy), documentados em `docs/deploy.md`. Mudanças que afetem portas, variáveis, proxy ou backup atualizam esse guia; o modo produção deve continuar falhando fechado em configuração insegura.
 - `.env.example` contém somente credenciais locais descartáveis. Não copie valores locais para produção. A inicialização padrão do produto não possui dados seed e o dashboard não pode usar fixtures como dados reais.
 - Alterações de schema são aditivas por padrão. Faça backup antes de migration de risco, documente rollback e nunca remova volumes ou registros para “limpar” o ambiente. Os testes não podem chamar comandos de reset, truncate ou exclusão global.
 

@@ -1,0 +1,26 @@
+{
+  "name": "fincore-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Interface React do FinCore, servida pelo Robyn com Inertia.js",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "vite build --watch --mode development",
+    "build": "vite build",
+    "test": "node --test tests/"
+  },
+  "dependencies": {
+    "@fortawesome/fontawesome-free": "7.3.1",
+    "@inertiajs/react": "3.11.0",
+    "bootstrap": "5.3.9",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "6.3.1",
+    "vite": "8.4.1"
+  }
+}

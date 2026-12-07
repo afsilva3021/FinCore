@@ -2,7 +2,7 @@
 
 ## Produto
 
-Aplicação web completa em pt-BR, com páginas renderizadas no servidor usando Robyn e templates HTML, Bootstrap, CSS e JavaScript. A API versionada dá suporte às integrações e aos consumidores externos; não é a interface principal do produto.
+Aplicação web completa em pt-BR, com páginas React servidas pelo Robyn via Inertia.js (rotas, sessão e regras no servidor), Bootstrap e CSS próprios. A API versionada dá suporte às integrações e aos consumidores externos; não é a interface principal do produto.
 
 ## Fase 1 — Fundação
 

@@ -2,11 +2,11 @@ import asyncio
 import os
 from datetime import date
 from decimal import Decimal
-from html import escape
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from inertia_testing import inertia_page
 from robyn.testing import TestClient as RobynTestClient
 from tortoise import Tortoise
 
@@ -79,8 +79,12 @@ async def test_settlement_page_shows_the_business_rule_that_failed() -> None:
     )
 
     assert response.status_code == 400
-    assert escape("O valor baixado não pode exceder o saldo em aberto.") in response.text
-    assert "Contas a receber" in response.text
+    page = inertia_page(response)
+    assert page["props"]["errors"] == {
+        "form": "O valor baixado não pode exceder o saldo em aberto."
+    }
+    assert page["props"]["title_type"] == "receivable"
+    assert page["url"] == "/receivables"
 
 
 @pytest.mark.asyncio
@@ -102,8 +106,11 @@ async def test_cancel_refusal_is_reported_on_the_receivables_page() -> None:
     )
 
     assert response.status_code == 400
-    assert "Somente títulos em aberto sem baixas podem ser cancelados." in response.text
-    assert "Contas a receber" in response.text
+    page = inertia_page(response)
+    assert page["props"]["errors"]["form"] == (
+        "Somente títulos em aberto sem baixas podem ser cancelados."
+    )
+    assert page["props"]["title_type"] == "receivable"
     assert (await FinancialTitle.get(id=title.id)).status != "cancelled"
 
 

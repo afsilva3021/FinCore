@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from inertia_testing import inertia_page, inertia_props
 from robyn.testing import TestClient as RobynTestClient
 from tortoise import Tortoise
 
@@ -165,26 +166,23 @@ async def test_synthetic_categories_group_analytic_subcategories_and_balances() 
     reconciliation_page = await asyncio.to_thread(client.get, "/reconciliation", headers=headers)
     transactions_page = await asyncio.to_thread(client.get, "/transactions", headers=headers)
     assert categories_page.status_code == 200
-    assert "Receitas operacionais" in categories_page.text
-    assert "Vendas de serviços" in categories_page.text
-    assert "Sintética" in categories_page.text
-    assert 'aria-controls="category-drawer"' in categories_page.text
-    assert (
-        'id="category-drawer"' in categories_page.text
-        and 'id="category-drawer" data-movement-drawer' in categories_page.text
-    )
+    categories = {item["name"]: item for item in inertia_props(categories_page)["categories"]}
+    assert categories["Receitas operacionais"]["category_kind"] == "synthetic"
+    assert categories["Vendas de serviços"]["parent_name"] == "Receitas operacionais"
+    assert inertia_page(categories_page)["component"] == "Categories"
     assert accounting_page.status_code == 200
-    assert "Conta contábil analítica" in accounting_page.text
-    assert "Saldo normal" in accounting_page.text
-    assert 'aria-controls="ledger-account-drawer"' in accounting_page.text
-    assert 'aria-controls="journal-entry-drawer"' in accounting_page.text
-    assert 'id="ledger-account-drawer" data-movement-drawer' in accounting_page.text
-    assert 'id="journal-entry-drawer" data-movement-drawer' in accounting_page.text
+    accounting = inertia_props(accounting_page)
+    assert inertia_page(accounting_page)["component"] == "Accounting"
+    ledger = {item["id"]: item for item in accounting["accounts"]}
+    assert ledger[str(group_account.id)]["balance"] == "35.00"
+    assert ledger[str(leaf_account.id)]["is_synthetic"] is False
     assert reconciliation_page.status_code == 200
-    assert 'aria-controls="ofx-import-drawer"' in reconciliation_page.text
-    assert 'id="ofx-import-drawer" data-movement-drawer' in reconciliation_page.text
+    assert inertia_page(reconciliation_page)["component"] == "Reconciliation"
     assert transactions_page.status_code == 200
-    assert "Receitas operacionais / Vendas de serviços" in transactions_page.text
+    transaction_categories = inertia_props(transactions_page)["categories"]
+    assert {"name": "Vendas de serviços", "parent_name": "Receitas operacionais"}.items() <= next(
+        item for item in transaction_categories if item["id"] == str(sales.id)
+    ).items()
 
     with pytest.raises(ValueError, match="categoria analítica"):
         await create_movement(
@@ -555,9 +553,9 @@ async def test_contact_crud_roles_isolation_and_reactivation() -> None:
 
     contacts_page = await asyncio.to_thread(client.get, "/contacts", headers=headers)
     assert contacts_page.status_code == 200
-    assert 'aria-controls="contact-drawer"' in contacts_page.text
-    assert "data-movement-drawer" in contacts_page.text
-    assert "data-drawer-initially-open" not in contacts_page.text
+    assert inertia_page(contacts_page)["component"] == "Contacts"
+    assert inertia_props(contacts_page)["editing"] is False
+    assert inertia_props(contacts_page)["errors"] == {}
 
     created = await post(
         "/contacts",
@@ -606,8 +604,10 @@ async def test_contact_crud_roles_isolation_and_reactivation() -> None:
     inactive_page = await asyncio.to_thread(
         client.get, "/contacts", headers=headers, query_params={"status": "inactive"}
     )
-    assert "Empresa Teste" in inactive_page.text
-    assert 'value="true"' in inactive_page.text
+    inactive = inertia_props(inactive_page)["contacts"]
+    assert [item["trade_name"] for item in inactive] == ["Empresa Teste"]
+    assert inactive[0]["is_active"] is False
+    assert inactive[0]["tax_id"] == "12.345.678/0001-90"
 
     reactivated = await post(
         f"/contacts/{contact.id}/active",
@@ -618,9 +618,12 @@ async def test_contact_crud_roles_isolation_and_reactivation() -> None:
     assert contact.is_active is True
     customer_page = await asyncio.to_thread(client.get, "/customers", headers=headers)
     supplier_page = await asyncio.to_thread(client.get, "/suppliers", headers=headers)
-    assert "Empresa Teste" in customer_page.text
-    assert "Empresa Teste" in supplier_page.text
-    assert "Reativar" not in customer_page.text
+    customers = inertia_props(customer_page)
+    assert customers["role"] == "customer"
+    assert [item["trade_name"] for item in customers["contacts"]] == ["Empresa Teste"]
+    assert all(item["is_active"] for item in customers["contacts"])
+    suppliers = inertia_props(supplier_page)["contacts"]
+    assert "Empresa Teste" in [item["trade_name"] for item in suppliers]
 
 
 @pytest.mark.asyncio
@@ -761,17 +764,16 @@ async def test_payables_and_receivables_pages_filter_titles_by_type_and_status()
     new_payable = await asyncio.to_thread(client.get, "/payables", headers=headers)
 
     assert payables.status_code == 200
-    assert "Contas a pagar" in payables.text
-    assert "Fornecedor vencido" in payables.text
-    assert "Vencido" in payables.text
-    assert "Cliente futuro" not in payables.text
+    payable_props = inertia_props(payables)
+    assert payable_props["title_type"] == "payable"
+    assert [(item["description"], item["state"]) for item in payable_props["titles"]] == [
+        ("Fornecedor vencido", "overdue")
+    ]
+    assert payable_props["summary"]["overdue_total"] == "125.00"
     assert receivables.status_code == 200
-    assert "Cliente futuro" in receivables.text
-    assert "Fornecedor vencido" not in receivables.text
-    assert "Visão geral" in dashboard.text
-    assert 'href="/customers"' in dashboard.text
-    assert 'href="/suppliers"' in dashboard.text
-    assert "Indicadores realizados" in dashboard.text
+    receivable_titles = [item["description"] for item in inertia_props(receivables)["titles"]]
+    assert receivable_titles == ["Cliente futuro"]
+    assert inertia_page(dashboard)["component"] == "Dashboard"
     assert "Fornecedor vencido" not in dashboard.text
     assert "Cliente futuro" not in dashboard.text
     assert title_transactions.status_code == 200
@@ -781,28 +783,20 @@ async def test_payables_and_receivables_pages_filter_titles_by_type_and_status()
     assert "dados fictícios para demonstração visual" not in dashboard.text
     assert accounts_page.status_code == 200
     assert account_form.status_code == 303
+    assert account_form.headers.get("location") == "/accounts"
     assert invalid_account_form.status_code == 400
+    assert "agência" in inertia_props(invalid_account_form)["errors"]["form"]
+    assert inertia_page(invalid_account_form)["url"] == "/accounts"
     form_account = await FinancialAccount.get(
         organization=organization, name=f"Conta formulário {suffix[:6]}"
     )
     assert form_account.bank_code == "001"
     assert form_account.branch_number == "0123-4"
     assert form_account.account_number == "000123-5"
-    assert "Contas cadastradas" in accounts_page.text
-    assert 'name="bank_name"' in accounts_page.text
-    assert 'name="bank_code"' in accounts_page.text
-    assert 'name="branch_number"' in accounts_page.text
-    assert 'name="account_number"' in accounts_page.text
-    assert "data-branch-mask" in accounts_page.text
-    assert "data-drawer-open" in accounts_page.text
-    assert "data-drawer-close>Cancelar</button>" in accounts_page.text
-    assert "＋ Novo título" in new_payable.text
-    assert "data-drawer-open" in new_payable.text
-    assert "Data de emissão" in new_payable.text
-    assert "Data de vencimento" in new_payable.text
-    assert "data-drawer-close>Cancelar</button>" in new_payable.text
-    assert 'role="dialog" aria-modal="true"' in new_payable.text
-    assert "data-drawer-backdrop" in new_payable.text
+    assert inertia_page(accounts_page)["component"] == "Accounts"
+    listed = {item["name"]: item for item in inertia_props(accounts_page)["accounts"]}
+    assert listed[f"Conta {suffix[:6]}"]["balance"] == "0.00"
+    assert inertia_props(new_payable)["summary"]["open_count"] == 1
 
 
 @pytest.mark.asyncio

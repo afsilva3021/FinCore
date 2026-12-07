@@ -1,6 +1,6 @@
 # Aplicação web e endpoints
 
-As páginas HTML são a interface principal do FinCore. Os formulários fazem validação server-side e dados são escapados pelos templates Jinja.
+As páginas são a interface principal do FinCore, em React + Inertia.js. Cada rota de página responde HTML na primeira visita (`templates/app.html` com o objeto da página) e JSON quando a requisição traz `X-Inertia: true` (cabeçalhos `X-Inertia: true` e `Vary: X-Inertia`). Versão de assets diferente em `X-Inertia-Version` → `409` com `X-Inertia-Location`. Formulários aceitam `application/json` (cliente Inertia) ou `application/x-www-form-urlencoded`; o token CSRF vem no campo `csrf` ou no cabeçalho `X-CSRF-Token`. Erros de validação retornam a mesma página com status 4xx e `props.errors.form`; o React escapa todo texto exibido.
 
 ## Páginas
 
@@ -16,7 +16,7 @@ As páginas HTML são a interface principal do FinCore. Os formulários fazem va
 - `GET /accounting` — plano de contas e diário.
 - `POST /accounting/accounts`, `POST /accounting/journals` — contas contábeis e rascunhos.
 - `POST /accounting/journals/:entry_id/update`, `/post`, `/reverse` — altera rascunhos, efetiva ou cria estorno.
-- `GET /static/*` — CSS e JavaScript da interface.
+- `GET /static/*` — `static/js/theme.js` e o bundle do Vite em `static/build/` (React, Bootstrap, Font Awesome e CSS da interface).
 - `GET /contacts`, `/customers`, `/suppliers` — contatos, clientes ou fornecedores; filtros `role` e `status` são aplicados na tela.
 - `GET /contacts/:contact_id/edit` — formulário lateral de edição do contato autenticado.
 - `POST /contacts`, `POST /contacts/:contact_id/update` — cria ou atualiza cliente/fornecedor, com CSRF.

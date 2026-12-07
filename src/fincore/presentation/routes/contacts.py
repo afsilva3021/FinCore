@@ -12,10 +12,7 @@ from fincore.application.counterparties import (
     set_counterparty_active,
 )
 from fincore.infrastructure.cep_lookup import CepLookupError, lookup_cep
-from fincore.infrastructure.models import (
-    Organization,
-    User,
-)
+from fincore.infrastructure.models import Organization
 from fincore.presentation.web import (
     CurrentUser,
     _current_user,
@@ -31,7 +28,7 @@ from fincore.presentation.web import (
 def register_counterparty_routes(app: object) -> None:
     async def render(
         request: Request,
-        user: User,
+        current: CurrentUser,
         organization: Organization,
         *,
         role: str = "all",
@@ -41,19 +38,16 @@ def register_counterparty_routes(app: object) -> None:
         message: str | None = None,
         editing: bool = False,
     ) -> Response:
-        return _response(
-            await _render_counterparties(
-                request,
-                user,
-                organization,
-                role=role,
-                status=status,
-                form=form,
-                error=error,
-                message=message,
-                editing=editing,
-            ),
-            400 if error else 200,
+        return await _render_counterparties(
+            request,
+            current,
+            organization,
+            role=role,
+            status=status,
+            form=form,
+            error=error,
+            message=message,
+            editing=editing,
         )
 
     async def index(request: Request, role_override: str | None = None) -> Response:
@@ -65,7 +59,7 @@ def register_counterparty_routes(app: object) -> None:
         message = request.query_params.get("message", "")
         return await render(
             request,
-            current[0],
+            current,
             await current[1].organization,
             role=role,
             status=status,
@@ -134,7 +128,7 @@ def register_counterparty_routes(app: object) -> None:
         }
         return await render(
             request,
-            current[0],
+            current,
             await current[1].organization,
             role=request.query_params.get("role", "all"),
             status=request.query_params.get("status", "all"),
@@ -177,7 +171,7 @@ def register_counterparty_routes(app: object) -> None:
             form["id"] = str(contact_id) if contact_id else ""
             return await render(
                 request,
-                current[0],
+                current,
                 organization,
                 role=role,
                 status=status,
@@ -218,7 +212,7 @@ def register_counterparty_routes(app: object) -> None:
             status = form.get("status", "all")
             return await render(
                 request,
-                current[0],
+                current,
                 await current[1].organization,
                 role=role,
                 status=status,

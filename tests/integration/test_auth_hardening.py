@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from inertia_testing import inertia_props
 from robyn.testing import TestClient as RobynTestClient
 from tortoise import Tortoise
 
@@ -91,7 +92,7 @@ async def test_login_page_answers_429_while_locked() -> None:
         body=urlencode({"csrf": token, "email": user.email, "password": PASSWORD}),
     )
     assert response.status_code == 429
-    assert "Muitas tentativas de login" in response.text
+    assert inertia_props(response)["errors"]["form"].startswith("Muitas tentativas de login")
 
 
 @pytest.mark.asyncio

@@ -38,7 +38,6 @@ from fincore.presentation.web import (
     _render_categories,
     _render_title_register,
     _render_transactions,
-    _response,
     _title_from_path,
     _valid_csrf,
     login_required,
@@ -49,7 +48,7 @@ def register_finance_routes(app: object) -> None:
     @app.get("/accounts")
     @login_required
     async def accounts_page(request: Request, current: CurrentUser) -> Response:
-        return _response(await _render_accounts(request, current[0], await current[1].organization))
+        return await _render_accounts(request, current, await current[1].organization)
 
     @app.post("/accounts")
     @login_required
@@ -78,15 +77,10 @@ def register_finance_routes(app: object) -> None:
                 account_number,
             )
         except ValueError as exc:
-            return _response(
-                await _render_accounts(request, current[0], organization, str(exc)), 400
-            )
+            return await _render_accounts(request, current, organization, str(exc), status=400)
         except IntegrityError:
-            return _response(
-                await _render_accounts(
-                    request, current[0], organization, "Já existe uma conta com esse nome."
-                ),
-                409,
+            return await _render_accounts(
+                request, current, organization, "Já existe uma conta com esse nome.", status=409
             )
         return _redirect("/accounts")
 
@@ -101,9 +95,7 @@ def register_finance_routes(app: object) -> None:
         account = await get_account(organization, account_id)
         if account is None:
             return _redirect("/accounts")
-        return _response(
-            await _render_accounts(request, current[0], organization, editing_account=account)
-        )
+        return await _render_accounts(request, current, organization, editing_account=account)
 
     @app.post("/accounts/:account_id/update")
     @login_required
@@ -131,21 +123,18 @@ def register_finance_routes(app: object) -> None:
                 form.get("account_number", ""),
             )
         except ValueError as exc:
-            return _response(
-                await _render_accounts(request, current[0], organization, str(exc), account, form),
-                400,
+            return await _render_accounts(
+                request, current, organization, str(exc), account, form, status=400
             )
         except IntegrityError:
-            return _response(
-                await _render_accounts(
-                    request,
-                    current[0],
-                    organization,
-                    "Já existe uma conta com esse nome.",
-                    account,
-                    form,
-                ),
-                409,
+            return await _render_accounts(
+                request,
+                current,
+                organization,
+                "Já existe uma conta com esse nome.",
+                account,
+                form,
+                status=409,
             )
         return _redirect("/accounts")
 
@@ -174,9 +163,7 @@ def register_finance_routes(app: object) -> None:
     @app.get("/categories")
     @login_required
     async def categories_page(request: Request, current: CurrentUser) -> Response:
-        return _response(
-            await _render_categories(request, current[0], await current[1].organization)
-        )
+        return await _render_categories(request, current, await current[1].organization)
 
     @app.post("/categories")
     @login_required
@@ -195,26 +182,22 @@ def register_finance_routes(app: object) -> None:
                 UUID(form["parent_id"]) if form.get("parent_id") else None,
             )
         except (ValueError, KeyError) as exc:
-            return _response(
-                await _render_categories(
-                    request,
-                    current[0],
-                    organization,
-                    str(exc) or "Selecione uma categoria superior válida.",
-                    form,
-                ),
-                400,
+            return await _render_categories(
+                request,
+                current,
+                organization,
+                str(exc) or "Selecione uma categoria superior válida.",
+                form,
+                status=400,
             )
         except IntegrityError:
-            return _response(
-                await _render_categories(
-                    request,
-                    current[0],
-                    organization,
-                    "Essa categoria já existe para esse tipo.",
-                    form,
-                ),
-                409,
+            return await _render_categories(
+                request,
+                current,
+                organization,
+                "Essa categoria já existe para esse tipo.",
+                form,
+                status=409,
             )
         return _redirect("/categories")
 
@@ -224,31 +207,22 @@ def register_finance_routes(app: object) -> None:
         default_type = request.query_params.get("type", "income")
         if default_type not in {"income", "expense", "transfer"}:
             default_type = "income"
-        return _response(
-            await _render_transactions(
-                request,
-                current[0],
-                await current[1].organization,
-                default_type=default_type,
-            )
+        return await _render_transactions(
+            request, current, await current[1].organization, default_type=default_type
         )
 
     @app.get("/payables")
     @login_required
     async def payables_page(request: Request, current: CurrentUser) -> Response:
-        return _response(
-            await _render_title_register(
-                request, current[0], await current[1].organization, "payable"
-            )
+        return await _render_title_register(
+            request, current, await current[1].organization, "payable"
         )
 
     @app.get("/receivables")
     @login_required
     async def receivables_page(request: Request, current: CurrentUser) -> Response:
-        return _response(
-            await _render_title_register(
-                request, current[0], await current[1].organization, "receivable"
-            )
+        return await _render_title_register(
+            request, current, await current[1].organization, "receivable"
         )
 
     async def _submit_title_form(request: Request, title_type: str) -> Response:
@@ -305,28 +279,24 @@ def register_finance_routes(app: object) -> None:
                 notes=form.get("notes", ""),
             )
         except (ValueError, KeyError) as exc:
-            return _response(
-                await _render_title_register(
-                    request,
-                    current[0],
-                    organization,
-                    title_type,
-                    str(exc) or "Confira os dados do título.",
-                    form,
-                ),
-                400,
+            return await _render_title_register(
+                request,
+                current,
+                organization,
+                title_type,
+                str(exc) or "Confira os dados do título.",
+                form,
+                status=400,
             )
         except IntegrityError:
-            return _response(
-                await _render_title_register(
-                    request,
-                    current[0],
-                    organization,
-                    title_type,
-                    "Não foi possível salvar o título; confira os dados e tente novamente.",
-                    form,
-                ),
-                409,
+            return await _render_title_register(
+                request,
+                current,
+                organization,
+                title_type,
+                "Não foi possível salvar o título; confira os dados e tente novamente.",
+                form,
+                status=409,
             )
         return _redirect(target)
 
@@ -373,11 +343,8 @@ def register_finance_routes(app: object) -> None:
             )
             return _redirect(target)
         except ValueError as exc:
-            return _response(
-                await _render_title_register(
-                    request, current[0], organization, title_type, str(exc)
-                ),
-                400,
+            return await _render_title_register(
+                request, current, organization, title_type, str(exc), status=400
             )
 
     @app.post("/titles/:title_id/cancel")
@@ -396,11 +363,8 @@ def register_finance_routes(app: object) -> None:
             await cancel_title(organization=organization, title_id=title.id)
             return _redirect(target)
         except ValueError as exc:
-            return _response(
-                await _render_title_register(
-                    request, current[0], organization, title_type, str(exc)
-                ),
-                400,
+            return await _render_title_register(
+                request, current, organization, title_type, str(exc), status=400
             )
 
     @app.post("/transactions")
@@ -444,20 +408,17 @@ def register_finance_routes(app: object) -> None:
                     settled=form.get("status") == "settled",
                 )
         except (ValueError, KeyError) as exc:
-            return _response(
-                await _render_transactions(request, current[0], organization, str(exc), form),
-                400,
+            return await _render_transactions(
+                request, current, organization, str(exc), form, status=400
             )
         except IntegrityError:
-            return _response(
-                await _render_transactions(
-                    request,
-                    current[0],
-                    organization,
-                    "Não foi possível salvar; confira se a movimentação já foi enviada.",
-                    form,
-                ),
-                409,
+            return await _render_transactions(
+                request,
+                current,
+                organization,
+                "Não foi possível salvar; confira se a movimentação já foi enviada.",
+                form,
+                status=409,
             )
         return _redirect("/transactions")
 
@@ -493,13 +454,11 @@ def register_finance_routes(app: object) -> None:
                 date.today(),
             )
         except (ValueError, KeyError, IntegrityError) as exc:
-            return _response(
-                await _render_transactions(
-                    request,
-                    current[0],
-                    organization,
-                    str(exc) or "Não foi possível estornar esta movimentação.",
-                ),
-                400,
+            return await _render_transactions(
+                request,
+                current,
+                organization,
+                str(exc) or "Não foi possível estornar esta movimentação.",
+                status=400,
             )
         return _redirect("/transactions")

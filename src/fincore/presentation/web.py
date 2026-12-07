@@ -1,18 +1,15 @@
-"""Páginas HTML renderizadas no servidor e fluxo seguro de identidade."""
+"""Sessão, CSRF, autorização e montagem das páginas React servidas pelo Inertia."""
 
 import json
 import secrets
-from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from http.cookies import SimpleCookie
-from pathlib import Path
 from urllib.parse import parse_qs, urlencode
 from uuid import UUID, uuid4
 
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
-from jinja2 import Environment, FileSystemLoader, select_autoescape
 from robyn import Request, Response
 
 from fincore.application.accounting import (
@@ -62,6 +59,20 @@ from fincore.infrastructure.models import (
     Organization,
     User,
 )
+from fincore.presentation import inertia
+from fincore.presentation.props import (
+    account_option,
+    account_row,
+    category_option,
+    clean_form,
+    format_tax_id,
+    iso,
+    ledger_row,
+    money,
+    movement_row,
+    title_row,
+    uuid_text,
+)
 
 COOKIE_AUTH = "fincore_session"
 COOKIE_CSRF = "fincore_csrf"
@@ -71,21 +82,12 @@ SESSION_TTL_SECONDS = 60 * 60 * 12
 CSRF_TTL_SECONDS = SESSION_TTL_SECONDS
 serializer = URLSafeTimedSerializer(settings.auth_secret)
 csrf_serializer = URLSafeTimedSerializer(settings.auth_secret, salt="fincore-csrf")
-template_env = Environment(
-    loader=FileSystemLoader(Path(__file__).parents[3] / "templates"),
-    autoescape=select_autoescape(["html", "xml"]),
-)
-# Perfil do membro da requisição atual, definido em _current_user e lido pelo layout para
-# mostrar o perfil, o menu de membros e o aviso de somente leitura.
-_current_role: ContextVar[str] = ContextVar("fincore_current_role", default="")
-template_env.globals["current_role"] = lambda: _current_role.get()
-template_env.globals["role_label"] = role_label
-template_env.globals["can_write"] = lambda: can_write(_current_role.get())
-template_env.globals["can_manage_members"] = lambda: can_manage_members(_current_role.get())
 
 # Escritas que não exigem perfil com permissão de alteração.
 WRITE_EXEMPT_PATHS = frozenset({"/login", "/register", "/logout"})
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+CurrentUser = tuple[User, Membership]
 
 
 async def enforce_write_permission(request: Request) -> Request | Response:
@@ -107,31 +109,20 @@ async def enforce_write_permission(request: Request) -> Request | Response:
             headers={"Content-Type": "application/json; charset=utf-8"},
             description=json.dumps({"error": {"code": "forbidden", "message": message}}),
         )
-    return Response(
-        status_code=403,
-        headers={"Content-Type": "text/html; charset=utf-8"},
-        description=_page("forbidden.html", message=message),
+    return await _forbidden(request, current, message)
+
+
+async def _forbidden(request: Request, current: CurrentUser | None, message: str) -> Response:
+    return await _inertia(
+        request, "Forbidden", {"message": message}, current=current, status=403, page_url="/"
     )
 
 
-def _format_tax_id(value: str | None) -> str:
-    if not value:
-        return "—"
-    digits = "".join(character for character in value if character.isdigit())
-    if len(digits) == 11:
-        return f"{digits[:3]}.{digits[3:6]}.{digits[6:9]}-{digits[9:]}"
-    if len(digits) == 14:
-        return f"{digits[:2]}.{digits[2:5]}.{digits[5:8]}/{digits[8:12]}-{digits[12:]}"
-    return value
-
-
-template_env.filters["format_tax_id"] = _format_tax_id
-
-
 def _response(body: str, status: int = 200) -> Response:
+    """Resposta de texto simples (erros fora das páginas, como 404 de um contato)."""
     return Response(
         status_code=status,
-        headers={"Content-Type": "text/html; charset=utf-8"},
+        headers={"Content-Type": "text/plain; charset=utf-8"},
         body=body,
     )
 
@@ -183,11 +174,11 @@ def _session_token(user: User, membership: Membership) -> str:
 def _client_ip(request: Request) -> str | None:
     """IP do cliente; o X-Forwarded-For só é aceito quando vem de um proxy confiável."""
     peer = request.ip_addr
-    if peer and peer in settings.trusted_proxies:
+    if peer and settings.is_trusted_proxy(peer):
         forwarded = request.headers.get("x-forwarded-for") or ""
         hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
         for hop in reversed(hops):
-            if hop not in settings.trusted_proxies:
+            if not settings.is_trusted_proxy(hop):
                 return hop
     return peer
 
@@ -200,14 +191,7 @@ async def _current_user(request: Request) -> tuple[User, Membership] | None:
         payload = serializer.loads(token, max_age=SESSION_TTL_SECONDS)
     except BadSignature, SignatureExpired:
         return None
-    current = await session_membership(payload.get("uid"), payload.get("org"), payload.get("sv"))
-    if current is None:
-        return None
-    _current_role.set(current[1].role)
-    return current
-
-
-CurrentUser = tuple[User, Membership]
+    return await session_membership(payload.get("uid"), payload.get("org"), payload.get("sv"))
 
 
 def _as_route(handler, wrapper):
@@ -220,7 +204,7 @@ def _as_route(handler, wrapper):
 
 
 def login_required(handler):
-    """Rotas HTML: sem sessão válida, redireciona para /login; senão injeta `current`."""
+    """Páginas: sem sessão válida, redireciona para /login; senão injeta `current`."""
 
     async def route(request: Request) -> Response:
         current = await _current_user(request)
@@ -250,6 +234,61 @@ def api_login_required(handler):
     return _as_route(handler, route)
 
 
+# --- Inertia ----------------------------------------------------------------------------
+
+
+def _errors(error: str | None) -> dict[str, str]:
+    """Erros no formato do Inertia (`props.errors`); mensagens gerais ficam em `form`."""
+    return {"form": error} if error else {}
+
+
+async def _inertia(
+    request: Request,
+    component: str,
+    props: dict[str, object],
+    *,
+    current: CurrentUser | None = None,
+    organization: Organization | None = None,
+    status: int = 200,
+    page_url: str | None = None,
+) -> Response:
+    """Renderiza um componente React com os props compartilhados por todas as páginas.
+
+    `page_url` é o endereço da tela exibida quando a resposta vem de um POST (erro de
+    validação ou resultado), para o navegador não ficar na URL da ação.
+    """
+    auth = None
+    if current is not None:
+        user, membership = current
+        if organization is None:
+            organization = await membership.organization
+        auth = {
+            "user": {"name": user.full_name, "email": user.email},
+            "organization": {"name": organization.name},
+            "role": membership.role,
+            "role_label": role_label(membership.role),
+            "can_write": can_write(membership.role),
+            "can_manage_members": can_manage_members(membership.role),
+        }
+    shared: dict[str, object] = {"auth": auth, "csrf": _csrf_from_auth(request), "errors": {}}
+    body_classes = []
+    if component.startswith("Auth/"):
+        body_classes.append("auth-body")
+    if auth is not None and not auth["can_write"]:
+        body_classes.append("is-readonly")
+    url = page_url if request.method.upper() != "GET" and page_url else None
+    return inertia.render(
+        request,
+        component,
+        {**shared, **props},
+        status=status,
+        url=url,
+        body_class=" ".join(body_classes),
+    )
+
+
+# --- Paginação --------------------------------------------------------------------------
+
 PAGE_SIZE = 50
 MAX_PAGE = 10_000
 
@@ -263,6 +302,13 @@ class PageInfo:
 
     def url(self, number: int) -> str:
         return "?" + urlencode({**self.params, "page": number})
+
+    def as_props(self) -> dict[str, object]:
+        return {
+            "number": self.number,
+            "previous_url": self.url(self.number - 1) if self.has_previous else None,
+            "next_url": self.url(self.number + 1) if self.has_next else None,
+        }
 
 
 def _page_number(request: Request) -> int:
@@ -282,13 +328,47 @@ async def _paginate(query, request: Request, *, keep: tuple[str, ...] = (), size
     return rows[:size], info
 
 
+# --- Formulários ------------------------------------------------------------------------
+
+
+def _form_value(value: object) -> str | None:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str | int | float | Decimal):
+        return str(value)
+    return None
+
+
 def _form_data(request: Request) -> dict[str, str]:
+    """Campos enviados pelo formulário: JSON (Inertia) ou application/x-www-form-urlencoded.
+
+    O token CSRF pode vir no campo `csrf` ou no cabeçalho `X-CSRF-Token`, que o cliente
+    React envia em toda visita.
+    """
     body = request.body.decode() if isinstance(request.body, bytes) else request.body
-    return {key: values[-1] for key, values in parse_qs(body or "", keep_blank_values=True).items()}
-
-
-def _page(template: str, **context: object) -> str:
-    return template_env.get_template(template).render(**context)
+    content_type = (request.headers.get("content-type") or "").lower()
+    form: dict[str, str] = {}
+    if content_type.startswith("application/json"):
+        try:
+            payload = json.loads(body or "{}")
+        except ValueError:
+            payload = {}
+        if isinstance(payload, dict):
+            for key, value in payload.items():
+                text = _form_value(value)
+                if text is not None:
+                    form[str(key)] = text
+    else:
+        form = {
+            key: values[-1] for key, values in parse_qs(body or "", keep_blank_values=True).items()
+        }
+    if not form.get("csrf"):
+        header_token = request.headers.get("x-csrf-token") or ""
+        if header_token:
+            form["csrf"] = header_token
+    return form
 
 
 def _form_uuid(form: dict[str, str], key: str, message: str) -> UUID:
@@ -324,52 +404,103 @@ def _csrf_from_auth(request: Request) -> str:
         return ""
 
 
+def _journal_lines_from_form(form: dict[str, str]) -> list[tuple[UUID, Decimal, Decimal]]:
+    line_inputs = []
+    for index in range(1, 13):
+        account_text = form.get(f"account_id_{index}", "")
+        debit = parse_line_amount(form.get(f"debit_{index}", ""))
+        credit = parse_line_amount(form.get(f"credit_{index}", ""))
+        if account_text or debit or credit:
+            if not account_text:
+                raise ValueError("Selecione uma conta em cada linha preenchida.")
+            line_inputs.append((UUID(account_text), debit, credit))
+    return line_inputs
+
+
+# --- Páginas ----------------------------------------------------------------------------
+
+
 async def _render_accounts(
     request: Request,
-    user: User,
+    current: CurrentUser,
     organization: Organization,
     error: str | None = None,
     editing_account: FinancialAccount | None = None,
     form: dict[str, str] | None = None,
-) -> str:
-    return _page(
-        "finance/accounts.html",
-        name=user.full_name,
+    *,
+    status: int = 200,
+) -> Response:
+    editing = None
+    if editing_account is not None:
+        editing = account_row(editing_account, Decimal("0"))
+        del editing["balance"]
+    return await _inertia(
+        request,
+        "Accounts",
+        {
+            "accounts": [
+                account_row(account, balance)
+                for account, balance in await get_account_balances(
+                    organization, include_inactive=True
+                )
+            ],
+            "editing_account": editing,
+            "form": clean_form(form),
+            "errors": _errors(error),
+        },
+        current=current,
         organization=organization,
-        csrf=_csrf_from_auth(request),
-        accounts=await get_account_balances(organization, include_inactive=True),
-        active="accounts",
-        section="Bancos e contas",
-        error=error,
-        editing_account=editing_account,
-        form=form or {},
+        status=status,
+        page_url=f"/accounts/{editing_account.id}/edit" if editing_account else "/accounts",
     )
 
 
 async def _render_categories(
     request: Request,
-    user: User,
+    current: CurrentUser,
     organization: Organization,
     error: str | None = None,
     form: dict[str, str] | None = None,
-) -> str:
-    return _page(
-        "finance/categories.html",
-        name=user.full_name,
+    *,
+    status: int = 200,
+) -> Response:
+    categories = await active_categories(organization)
+    return await _inertia(
+        request,
+        "Categories",
+        {
+            "categories": [
+                {
+                    "id": str(category.id),
+                    "name": category.name,
+                    "parent_id": uuid_text(category.parent_id),
+                    "parent_name": category.parent.name if category.parent_id else "",
+                    "category_kind": category.category_kind,
+                    "transaction_type": category.transaction_type,
+                }
+                for category in categories
+            ],
+            "parent_categories": [
+                {
+                    "id": str(parent.id),
+                    "name": parent.name,
+                    "transaction_type": parent.transaction_type,
+                }
+                for parent in await synthetic_root_categories(organization)
+            ],
+            "form": clean_form(form),
+            "errors": _errors(error),
+        },
+        current=current,
         organization=organization,
-        csrf=_csrf_from_auth(request),
-        categories=await active_categories(organization),
-        parent_categories=await synthetic_root_categories(organization),
-        active="categories",
-        section="Categorias",
-        error=error,
-        form=form or {},
+        status=status,
+        page_url="/categories",
     )
 
 
 async def _render_counterparties(
     request: Request,
-    user: User,
+    current: CurrentUser,
     organization: Organization,
     *,
     role: str = "all",
@@ -378,7 +509,7 @@ async def _render_counterparties(
     error: str | None = None,
     message: str | None = None,
     editing: bool = False,
-) -> str:
+) -> Response:
     if role not in {"all", "customer", "supplier"}:
         role = "all"
     if status not in {"all", "active", "inactive"}:
@@ -402,71 +533,118 @@ async def _render_counterparties(
         key: value for key in ("role", "status") if (value := request.query_params.get(key, ""))
     }
     pagination = PageInfo(number, number > 1, len(rows) > PAGE_SIZE, params)
-    return _page(
-        "finance/contacts.html",
-        name=user.full_name,
+    filters = urlencode({"role": role, "status": status})
+    return await _inertia(
+        request,
+        "Contacts",
+        {
+            "contacts": [
+                {
+                    "id": str(contact.id),
+                    "name": contact.name,
+                    "trade_name": contact.trade_name or "",
+                    "person_type": contact.person_type,
+                    "tax_id": format_tax_id(contact.tax_id),
+                    "email": contact.email or "",
+                    "phone": contact.phone or "",
+                    "is_customer": contact.is_customer,
+                    "is_supplier": contact.is_supplier,
+                    "is_active": contact.is_active,
+                }
+                for contact in contacts
+            ],
+            "pagination": pagination.as_props(),
+            "role": role,
+            "status": status,
+            "form": clean_form(form),
+            "editing": editing,
+            "message": message or None,
+            "errors": _errors(error),
+        },
+        current=current,
         organization=organization,
-        csrf=_csrf_from_auth(request),
-        contacts=contacts,
-        pagination=pagination,
-        role=role,
-        status=status,
-        form=form,
-        editing=editing,
-        open_drawer=editing or error is not None,
-        error=error,
-        message=message,
-        page_title={"customer": "Clientes", "supplier": "Fornecedores"}.get(
-            role, "Clientes e fornecedores"
-        ),
-        form_title={"customer": "cliente", "supplier": "fornecedor"}.get(role, "contato"),
-        active="contacts" if role == "all" else role + "s",
-        section={"customer": "Clientes", "supplier": "Fornecedores"}.get(
-            role, "Clientes e fornecedores"
+        status=400 if error else 200,
+        page_url=(
+            f"/contacts/{form.get('id')}/edit?{filters}"
+            if editing and form.get("id")
+            else f"/contacts?{filters}"
         ),
     )
 
 
 async def _render_transactions(
     request: Request,
-    user: User,
+    current: CurrentUser,
     organization: Organization,
     error: str | None = None,
     form: dict[str, str] | None = None,
     default_type: str = "income",
-) -> str:
+    *,
+    status: int = 200,
+) -> Response:
     transactions, pagination = await _paginate(transactions_query(organization), request)
-    return _page(
-        "finance/transactions.html",
-        name=user.full_name,
+    rows = []
+    for item in transactions:
+        row = movement_row(item)
+        row["category_name"] = item.category.name if item.category_id else ""
+        row["can_settle"] = item.status == "open"
+        row["can_reverse"] = (
+            item.status != "open"
+            and not item.reversal_of_id
+            and item.transaction_type in {"income", "expense", "transfer_in", "transfer_out"}
+        )
+        row["reversal_key"] = str(uuid4())
+        rows.append(row)
+    return await _inertia(
+        request,
+        "Transactions",
+        {
+            "operation_key": str(uuid4()),
+            "today": date.today().isoformat(),
+            "accounts": [
+                account_option(account) for account in await active_accounts(organization)
+            ],
+            "categories": [
+                category_option(category) for category in await analytic_categories(organization)
+            ],
+            "transactions": rows,
+            "pagination": pagination.as_props(),
+            "form": clean_form(form) or {"transaction_type": default_type},
+            "errors": _errors(error),
+        },
+        current=current,
         organization=organization,
-        csrf=_csrf_from_auth(request),
-        operation_key=str(uuid4()),
-        today=date.today().isoformat(),
-        accounts=await active_accounts(organization),
-        categories=await analytic_categories(organization),
-        transactions=transactions,
-        pagination=pagination,
-        reversal_keys={str(item.id): str(uuid4()) for item in transactions},
-        error=error,
-        form=form or {"transaction_type": default_type},
+        status=status,
+        page_url="/transactions",
     )
+
+
+PAYMENT_METHODS = [
+    ("bank_transfer", "Transferência"),
+    ("pix", "Pix"),
+    ("boleto", "Boleto"),
+    ("card", "Cartão"),
+    ("cash", "Dinheiro"),
+    ("other", "Outro"),
+]
 
 
 async def _render_title_register(
     request: Request,
-    user: User,
+    current: CurrentUser,
     organization: Organization,
     title_type: str,
     error: str | None = None,
     form: dict[str, str] | None = None,
-) -> str:
+    *,
+    status: int = 200,
+) -> Response:
     """Renderiza títulos próprios, sem consultar o extrato de transações."""
     query_params = request.query_params
     search = query_params.get("q", "").strip()[:120]
-    status = query_params.get("status", "open")
-    if status not in {"open", "partial", "settled", "overdue", "cancelled", "all"}:
-        status = "open"
+    title_status = query_params.get("status", "open")
+    if title_status not in {"open", "partial", "settled", "overdue", "cancelled", "all"}:
+        title_status = "open"
     start_raw = query_params.get("due_from", "")
     end_raw = query_params.get("due_to", "")
     try:
@@ -486,22 +664,16 @@ async def _render_title_register(
         base_query = base_query.filter(due_date__gte=due_from)
     if due_to:
         base_query = base_query.filter(due_date__lte=due_to)
-    if status == "open":
-        base_query = base_query.filter(status="open")
-    elif status == "partial":
-        base_query = base_query.filter(status="partial")
-    elif status == "settled":
-        base_query = base_query.filter(status="settled")
-    elif status == "overdue":
+    if title_status in {"open", "partial", "settled", "cancelled"}:
+        base_query = base_query.filter(status=title_status)
+    elif title_status == "overdue":
         base_query = base_query.filter(status__in=["open", "partial"], due_date__lt=today)
-    elif status == "cancelled":
-        base_query = base_query.filter(status="cancelled")
     titles, pagination = await _paginate(
         base_query.select_related("account", "category", "counterparty").order_by(
             "due_date", "-created_at"
         ),
         request,
-        keep=("status",),
+        keep=("status", "q", "due_from", "due_to"),
     )
     is_payable = title_type == "payable"
     all_titles = await unsettled_titles(organization, title_type)
@@ -509,134 +681,165 @@ async def _render_title_register(
     overdue_titles = [item for item in all_titles if item.due_date < today]
     balances = await title_balances(titles)
     settlement_ids = await title_ids_with_settlements(item.id for item in titles)
-    accounts = await active_accounts(organization)
-    categories = await analytic_categories(organization, "expense" if is_payable else "income")
-    return _page(
-        "finance/title_register.html",
-        name=user.full_name,
-        organization=organization,
-        csrf=_csrf_from_auth(request),
-        active="payables" if is_payable else "receivables",
-        section="Contas a pagar" if is_payable else "Contas a receber",
-        title_type=title_type,
-        accounts=accounts,
-        categories=categories,
-        counterparties=await list_counterparties(
-            organization,
-            role="supplier" if is_payable else "customer",
-            status="active",
-        ),
-        payment_methods=[
-            ("bank_transfer", "Transferência"),
-            ("pix", "Pix"),
-            ("boleto", "Boleto"),
-            ("card", "Cartão"),
-            ("cash", "Dinheiro"),
-            ("other", "Outro"),
-        ],
-        titles=titles,
-        pagination=pagination,
-        title_states={
-            str(item.id): "overdue"
+    rows = []
+    for item in titles:
+        state = (
+            "overdue"
             if item.due_date < today and item.status in {"open", "partial"}
             else item.status
-            for item in titles
+        )
+        row = title_row(item, balances[item.id], state)
+        row["can_settle"] = item.status in {"open", "partial"}
+        row["can_cancel"] = item.status == "open" and item.id not in settlement_ids
+        row["operation_key"] = str(uuid4())
+        rows.append(row)
+    target = "/payables" if is_payable else "/receivables"
+    return await _inertia(
+        request,
+        "Titles",
+        {
+            "title_type": title_type,
+            "accounts": [
+                account_option(account) for account in await active_accounts(organization)
+            ],
+            "categories": [
+                category_option(category)
+                for category in await analytic_categories(
+                    organization, "expense" if is_payable else "income"
+                )
+            ],
+            "counterparties": [
+                {"name": contact.name, "trade_name": contact.trade_name or ""}
+                for contact in await list_counterparties(
+                    organization,
+                    role="supplier" if is_payable else "customer",
+                    status="active",
+                )
+            ],
+            "payment_methods": [list(method) for method in PAYMENT_METHODS],
+            "titles": rows,
+            "pagination": pagination.as_props(),
+            "summary": {
+                "title_count": len(titles),
+                "open_count": len(all_titles),
+                "open_total": money(sum(all_balances.values(), Decimal("0.00"))),
+                "overdue_count": len(overdue_titles),
+                "overdue_total": money(
+                    sum((all_balances[item.id] for item in overdue_titles), Decimal("0.00"))
+                ),
+            },
+            "filters": {
+                "q": search,
+                "status": title_status,
+                "due_from": due_from.isoformat() if due_from else start_raw,
+                "due_to": due_to.isoformat() if due_to else end_raw,
+            },
+            "today": today.isoformat(),
+            "form": clean_form(form),
+            "errors": _errors(error),
         },
-        balances=balances,
-        settlement_ids=settlement_ids,
-        operation_keys={str(item.id): str(uuid4()) for item in titles},
-        title_count=len(titles),
-        open_count=len(all_titles),
-        open_total=sum(all_balances.values(), Decimal("0.00")),
-        overdue_count=len(overdue_titles),
-        overdue_total=sum((all_balances[item.id] for item in overdue_titles), Decimal("0.00")),
-        today=today.isoformat(),
-        search=search,
+        current=current,
+        organization=organization,
         status=status,
-        due_from=due_from.isoformat() if due_from else start_raw,
-        due_to=due_to.isoformat() if due_to else end_raw,
-        issue_today=today.isoformat(),
-        form=form or {},
-        error=error,
+        page_url=target,
     )
 
 
 async def _render_accounting(
     request: Request,
-    user: User,
+    current: CurrentUser,
     organization: Organization,
     error: str | None = None,
     open_drawer: str | None = None,
-) -> str:
+    *,
+    status: int = 200,
+) -> Response:
     entries, pagination = await _paginate(journal_entries_query(organization), request)
     # Todas as linhas dos lançamentos exibidos numa só query (antes: uma por lançamento).
     lines_by_entry = await journal_lines_by_entry(entry.id for entry in entries)
+    reversals = await reversed_entry_ids(organization)
     entry_rows = []
     for entry in entries:
         lines = lines_by_entry.get(entry.id, [])
-        debit = sum((line.debit for line in lines), Decimal("0.00"))
-        credit = sum((line.credit for line in lines), Decimal("0.00"))
-        entry_rows.append((entry, lines, debit, credit))
-    reversals = await reversed_entry_ids(organization)
-    accounts = await get_ledger_balances(organization)
-    return _page(
-        "accounting/index.html",
-        name=user.full_name,
+        entry_rows.append(
+            {
+                "id": str(entry.id),
+                "entry_date": iso(entry.entry_date),
+                "description": entry.description,
+                "status": entry.status,
+                "is_reversal": entry.reversal_of_id is not None,
+                "is_reversed": entry.id in reversals,
+                "debit_total": money(sum((line.debit for line in lines), Decimal("0.00"))),
+                "credit_total": money(sum((line.credit for line in lines), Decimal("0.00"))),
+                "lines": [
+                    {
+                        "account_id": str(line.account_id),
+                        "account_code": line.account.code,
+                        "account_name": line.account.name,
+                        "debit": money(line.debit),
+                        "credit": money(line.credit),
+                    }
+                    for line in lines
+                ],
+            }
+        )
+    return await _inertia(
+        request,
+        "Accounting",
+        {
+            "idempotency_key": str(uuid4()),
+            "today": date.today().isoformat(),
+            "accounts": [
+                ledger_row(account, balance)
+                for account, balance in await get_ledger_balances(organization)
+            ],
+            "entries": entry_rows,
+            "pagination": pagination.as_props(),
+            "open_drawer": open_drawer,
+            "errors": _errors(error),
+        },
+        current=current,
         organization=organization,
-        csrf=_csrf_from_auth(request),
-        idempotency_key=str(uuid4()),
-        today=date.today().isoformat(),
-        accounts=accounts,
-        posting_accounts=[
-            (account, balance) for account, balance in accounts if not account.is_synthetic
-        ],
-        parent_accounts=[
-            (account, balance) for account, balance in accounts if account.is_synthetic
-        ],
-        entries=entry_rows,
-        pagination=pagination,
-        reversed_ids=reversals,
-        error=error,
-        open_drawer=open_drawer,
+        status=status,
+        page_url="/accounting",
     )
-
-
-def _journal_lines_from_form(form: dict[str, str]) -> list[tuple[UUID, Decimal, Decimal]]:
-    line_inputs = []
-    for index in range(1, 13):
-        account_text = form.get(f"account_id_{index}", "")
-        debit = parse_line_amount(form.get(f"debit_{index}", ""))
-        credit = parse_line_amount(form.get(f"credit_{index}", ""))
-        if account_text or debit or credit:
-            if not account_text:
-                raise ValueError("Selecione uma conta em cada linha preenchida.")
-            line_inputs.append((UUID(account_text), debit, credit))
-    return line_inputs
 
 
 async def _render_members(
     request: Request,
-    user: User,
-    membership: Membership,
+    current: CurrentUser,
     organization: Organization,
     *,
     error: str | None = None,
     message: str | None = None,
     form: dict[str, str] | None = None,
-) -> str:
-    return _page(
-        "finance/members.html",
-        name=user.full_name,
+    status: int = 200,
+) -> Response:
+    me = current[1]
+    return await _inertia(
+        request,
+        "Members",
+        {
+            "members": [
+                {
+                    "id": str(member.id),
+                    "name": member.user.full_name,
+                    "email": member.user.email,
+                    "role": member.role,
+                    "is_active": member.is_active,
+                    "is_me": member.id == me.id,
+                }
+                for member in await list_members(organization)
+            ],
+            "roles": [[key, label] for key, label in ROLE_LABELS.items()],
+            "role_descriptions": ROLE_DESCRIPTIONS,
+            "password_rules": PASSWORD_RULES_TEXT,
+            "message": message or None,
+            "form": clean_form(form),
+            "errors": _errors(error),
+        },
+        current=current,
         organization=organization,
-        csrf=_csrf_from_auth(request),
-        members=await list_members(organization),
-        me=membership,
-        roles=ROLE_LABELS,
-        role_descriptions=ROLE_DESCRIPTIONS,
-        password_rules=PASSWORD_RULES_TEXT,
-        active="members",
-        section="Membros",
-        error=error,
-        message=message,
-        form=form or {},
+        status=status,
+        page_url="/members",
     )

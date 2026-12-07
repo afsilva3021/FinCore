@@ -6,10 +6,12 @@ CONTENT_SECURITY_POLICY = "; ".join(
     [
         "default-src 'self'",
         # Sem 'unsafe-inline': nenhum script inline é executado, o que bloqueia XSS refletido.
-        "script-src 'self' https://cdn.jsdelivr.net",
-        "style-src 'self' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com "
-        "https://fonts.googleapis.com",
-        "font-src 'self' https://cdnjs.cloudflare.com https://fonts.gstatic.com",
+        # React, Bootstrap e Font Awesome vêm do bundle do Vite (/static/build), sem CDN; os
+        # dados da página inicial do Inertia ficam num <script type="application/json">, que
+        # não é executado.
+        "script-src 'self'",
+        "style-src 'self' https://fonts.googleapis.com",
+        "font-src 'self' https://fonts.gstatic.com",
         # data: é usado pelos ícones SVG embutidos no CSS do Bootstrap.
         "img-src 'self' data:",
         "connect-src 'self'",

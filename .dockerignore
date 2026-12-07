@@ -20,3 +20,11 @@ docs
 compose*.yaml
 Dockerfile
 .dockerignore
+# A interface é compilada dentro da imagem (estágio frontend do Dockerfile).
+frontend/node_modules
+frontend/tests
+static/build
+# Operação da VPS: fica no host, não na imagem.
+backups
+deploy
+scripts
