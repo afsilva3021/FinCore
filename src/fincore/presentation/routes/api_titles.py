@@ -4,7 +4,9 @@ from datetime import date
 from decimal import Decimal
 from uuid import UUID
 
-from robyn import Request, Response
+from django.http import HttpRequest, HttpResponse
+from django.urls import path
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
 from fincore.application.queries import get_title, title_settlements, titles_api_query
 from fincore.application.titles import cancel_title, create_titles, settle_title, title_balances
@@ -92,7 +94,7 @@ def _optional_amount(payload: dict[str, object], key: str) -> Decimal:
     return parse_api_amount(value)
 
 
-def _error(exc: ValueError) -> Response:
+def _error(exc: ValueError) -> HttpResponse:
     message = str(exc)
     if "não encontrado" in message:
         return error_response("not_found", message, 404)
@@ -101,128 +103,132 @@ def _error(exc: ValueError) -> Response:
     return error_response("invalid_title", message, 400)
 
 
-async def _owned_title(request: Request, current: CurrentUser) -> FinancialTitle | None:
+def _owned_title(title_id_raw: str, current: CurrentUser) -> FinancialTitle | None:
     try:
-        title_id = UUID(request.path_params["title_id"])
-    except KeyError, ValueError:
+        title_id = UUID(title_id_raw)
+    except ValueError:
         return None
-    return await get_title(await current[1].organization, title_id)
+    return get_title(current[1].organization, title_id)
 
 
-def register_title_api_routes(app: object) -> None:
-    @app.get("/api/v1/titles")
-    @api_login_required
-    async def api_titles(request: Request, current: CurrentUser) -> Response:
+@require_http_methods(["GET", "POST"])
+@api_login_required
+def api_titles_endpoint(request: HttpRequest, current: CurrentUser) -> HttpResponse:
+    if request.method == "GET":
         try:
             limit, offset = pagination(request)
         except ValueError:
             return error_response("invalid_pagination", "Paginação inválida.", 400)
         query = titles_api_query(
-            await current[1].organization,
-            title_type=request.query_params.get("type", None),
-            status=request.query_params.get("status", None),
+            current[1].organization,
+            title_type=request.GET.get("type", None),
+            status=request.GET.get("status", None),
         )
-        total = await query.count()
-        titles = list(await query.offset(offset).limit(limit))
-        balances = await title_balances(titles)
+        total = query.count()
+        titles = list(query[offset : offset + limit])
+        balances = title_balances(titles)
         items = [title_json(title, balances[title.id]) for title in titles]
         return json_response({"items": items, "limit": limit, "offset": offset, "total": total})
 
-    @app.get("/api/v1/titles/:title_id")
-    @api_login_required
-    async def api_title_detail(request: Request, current: CurrentUser) -> Response:
-        title = await _owned_title(request, current)
-        if title is None:
-            return error_response("not_found", "Título não encontrado.", 404)
-        balances = await title_balances([title])
-        data = title_json(title, balances[title.id])
-        data["settlements"] = [settlement_json(item) for item in await title_settlements(title)]
-        return json_response(data)
-
-    @app.post("/api/v1/titles")
-    @api_login_required
-    async def api_create_titles(request: Request, current: CurrentUser) -> Response:
-        if not require_csrf(request):
-            return error_response("csrf_failed", "Token CSRF ausente ou inválido.", 403)
-        try:
-            payload = json_payload(request)
-            title_type = _text(payload, "type")
-            installments = payload.get("installments", 1)
-            if not isinstance(installments, int) or isinstance(installments, bool):
-                raise ValueError("installments deve ser um número inteiro.")
-            category = payload.get("category_id")
-            titles = await create_titles(
-                organization=await current[1].organization,
-                user=current[0],
-                operation_key=_uuid(payload, "operation_key"),
-                title_type=title_type,
-                description=_text(payload, "description"),
-                counterparty_name=_text(payload, "counterparty_name"),
-                party_type="supplier" if title_type == "payable" else "customer",
-                account_id=_uuid(payload, "account_id"),
-                category_id=UUID(str(category)) if category else None,
-                amount=parse_api_amount(_text(payload, "amount")),
-                issue_date=_date(payload, "issue_date"),
-                due_date=_date(payload, "due_date"),
-                payment_method=_text(payload, "payment_method"),
-                payment_terms="installment" if installments > 1 else "cash",
-                installment_count=installments,
-                document_number=_text(payload, "document_number", required=False),
-                notes=_text(payload, "notes", required=False),
-            )
-        except ValueError as exc:
-            return _error(exc)
-        balances = await title_balances(titles)
-        return json_response(
-            {"items": [title_json(title, balances[title.id]) for title in titles]}, 201
+    if not require_csrf(request):
+        return error_response("csrf_failed", "Token CSRF ausente ou inválido.", 403)
+    try:
+        payload = json_payload(request)
+        title_type = _text(payload, "type")
+        installments = payload.get("installments", 1)
+        if not isinstance(installments, int) or isinstance(installments, bool):
+            raise ValueError("installments deve ser um número inteiro.")
+        category = payload.get("category_id")
+        titles = create_titles(
+            organization=current[1].organization,
+            user=current[0],
+            operation_key=_uuid(payload, "operation_key"),
+            title_type=title_type,
+            description=_text(payload, "description"),
+            counterparty_name=_text(payload, "counterparty_name"),
+            party_type="supplier" if title_type == "payable" else "customer",
+            account_id=_uuid(payload, "account_id"),
+            category_id=UUID(str(category)) if category else None,
+            amount=parse_api_amount(_text(payload, "amount")),
+            issue_date=_date(payload, "issue_date"),
+            due_date=_date(payload, "due_date"),
+            payment_method=_text(payload, "payment_method"),
+            payment_terms="installment" if installments > 1 else "cash",
+            installment_count=installments,
+            document_number=_text(payload, "document_number", required=False),
+            notes=_text(payload, "notes", required=False),
         )
+    except ValueError as exc:
+        return _error(exc)
+    balances = title_balances(titles)
+    return json_response(
+        {"items": [title_json(title, balances[title.id]) for title in titles]}, 201
+    )
 
-    @app.post("/api/v1/titles/:title_id/settlements")
-    @api_login_required
-    async def api_settle_title(request: Request, current: CurrentUser) -> Response:
-        if not require_csrf(request):
-            return error_response("csrf_failed", "Token CSRF ausente ou inválido.", 403)
-        title = await _owned_title(request, current)
-        if title is None:
-            return error_response("not_found", "Título não encontrado.", 404)
-        try:
-            payload = json_payload(request)
-            settlement = await settle_title(
-                organization=await current[1].organization,
-                user=current[0],
-                title_id=title.id,
-                operation_key=_uuid(payload, "operation_key"),
-                amount_applied=parse_api_amount(_text(payload, "amount_applied")),
-                paid_on=_date(payload, "paid_on"),
-                account_id=_uuid(payload, "account_id"),
-                payment_method=_text(payload, "payment_method"),
-                discount=_optional_amount(payload, "discount"),
-                interest=_optional_amount(payload, "interest"),
-                fine=_optional_amount(payload, "fine"),
-                fees=_optional_amount(payload, "fees"),
-                proof_reference=_text(payload, "proof_reference", required=False),
-                notes=_text(payload, "notes", required=False),
-            )
-        except ValueError as exc:
-            return _error(exc)
-        if settlement.title_id != title.id:
-            return error_response(
-                "idempotency_conflict", "A chave já foi usada para outra baixa.", 409
-            )
-        return json_response(settlement_json(settlement), 201)
 
-    @app.post("/api/v1/titles/:title_id/cancel")
-    @api_login_required
-    async def api_cancel_title(request: Request, current: CurrentUser) -> Response:
-        if not require_csrf(request):
-            return error_response("csrf_failed", "Token CSRF ausente ou inválido.", 403)
-        title = await _owned_title(request, current)
-        if title is None:
-            return error_response("not_found", "Título não encontrado.", 404)
-        try:
-            title = await cancel_title(
-                organization=await current[1].organization, title_id=title.id
-            )
-        except ValueError as exc:
-            return error_response("invalid_state", str(exc), 409)
-        return json_response(title_json(title, (await title_balances([title]))[title.id]))
+@require_GET
+@api_login_required
+def api_title_detail(request: HttpRequest, current: CurrentUser, title_id: str) -> HttpResponse:
+    title = _owned_title(title_id, current)
+    if title is None:
+        return error_response("not_found", "Título não encontrado.", 404)
+    balances = title_balances([title])
+    data = title_json(title, balances[title.id])
+    data["settlements"] = [settlement_json(item) for item in title_settlements(title)]
+    return json_response(data)
+
+
+@require_POST
+@api_login_required
+def api_settle_title(request: HttpRequest, current: CurrentUser, title_id: str) -> HttpResponse:
+    if not require_csrf(request):
+        return error_response("csrf_failed", "Token CSRF ausente ou inválido.", 403)
+    title = _owned_title(title_id, current)
+    if title is None:
+        return error_response("not_found", "Título não encontrado.", 404)
+    try:
+        payload = json_payload(request)
+        settlement = settle_title(
+            organization=current[1].organization,
+            user=current[0],
+            title_id=title.id,
+            operation_key=_uuid(payload, "operation_key"),
+            amount_applied=parse_api_amount(_text(payload, "amount_applied")),
+            paid_on=_date(payload, "paid_on"),
+            account_id=_uuid(payload, "account_id"),
+            payment_method=_text(payload, "payment_method"),
+            discount=_optional_amount(payload, "discount"),
+            interest=_optional_amount(payload, "interest"),
+            fine=_optional_amount(payload, "fine"),
+            fees=_optional_amount(payload, "fees"),
+            proof_reference=_text(payload, "proof_reference", required=False),
+            notes=_text(payload, "notes", required=False),
+        )
+    except ValueError as exc:
+        return _error(exc)
+    if settlement.title_id != title.id:
+        return error_response("idempotency_conflict", "A chave já foi usada para outra baixa.", 409)
+    return json_response(settlement_json(settlement), 201)
+
+
+@require_POST
+@api_login_required
+def api_cancel_title(request: HttpRequest, current: CurrentUser, title_id: str) -> HttpResponse:
+    if not require_csrf(request):
+        return error_response("csrf_failed", "Token CSRF ausente ou inválido.", 403)
+    title = _owned_title(title_id, current)
+    if title is None:
+        return error_response("not_found", "Título não encontrado.", 404)
+    try:
+        title = cancel_title(organization=current[1].organization, title_id=title.id)
+    except ValueError as exc:
+        return error_response("invalid_state", str(exc), 409)
+    return json_response(title_json(title, title_balances([title])[title.id]))
+
+
+urlpatterns = [
+    path("api/v1/titles", api_titles_endpoint),
+    path("api/v1/titles/<str:title_id>", api_title_detail),
+    path("api/v1/titles/<str:title_id>/settlements", api_settle_title),
+    path("api/v1/titles/<str:title_id>/cancel", api_cancel_title),
+]

@@ -35,6 +35,7 @@ RUN groupadd --system --gid 10001 fincore \
        --home-dir /nonexistent --shell /usr/sbin/nologin fincore
 WORKDIR /app
 COPY --from=build /app /app
+COPY manage.py ./manage.py
 COPY templates ./templates
 COPY static ./static
 COPY --from=frontend /app/static/build ./static/build

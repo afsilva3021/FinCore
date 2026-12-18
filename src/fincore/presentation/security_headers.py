@@ -1,6 +1,6 @@
 """Headers HTTP de segurança aplicados a todas as respostas da aplicação."""
 
-from robyn import Response
+from django.http import HttpResponse
 
 CONTENT_SECURITY_POLICY = "; ".join(
     [
@@ -34,9 +34,9 @@ SECURITY_HEADERS = {
 HSTS_VALUE = "max-age=31536000; includeSubDomains"
 
 
-def apply_security_headers(response: Response, *, https: bool) -> Response:
+def apply_security_headers(response: HttpResponse, *, https: bool) -> HttpResponse:
     for name, value in SECURITY_HEADERS.items():
-        response.headers.set(name, value)
+        response[name] = value
     if https:
-        response.headers.set("Strict-Transport-Security", HSTS_VALUE)
+        response["Strict-Transport-Security"] = HSTS_VALUE
     return response

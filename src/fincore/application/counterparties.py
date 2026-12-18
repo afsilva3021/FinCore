@@ -3,7 +3,7 @@
 import re
 from uuid import UUID
 
-from tortoise.exceptions import IntegrityError
+from django.db import IntegrityError
 
 from fincore.infrastructure.models import Counterparty, Organization
 
@@ -48,7 +48,7 @@ def validate_counterparty(
     return cleaned_name, normalized_tax_id, party_type
 
 
-async def list_counterparties(
+def list_counterparties(
     organization: Organization,
     *,
     role: str = "all",
@@ -56,7 +56,7 @@ async def list_counterparties(
     limit: int | None = None,
     offset: int = 0,
 ) -> list[Counterparty]:
-    query = Counterparty.filter(organization=organization)
+    query = Counterparty.objects.filter(organization=organization)
     if role == "customer":
         query = query.filter(is_customer=True)
     elif role == "supplier":
@@ -65,19 +65,19 @@ async def list_counterparties(
         query = query.filter(is_active=True)
     elif status == "inactive":
         query = query.filter(is_active=False)
-    query = query.order_by("name", "party_type").offset(offset)
+    query = query.order_by("name", "party_type")
     if limit is not None:
-        query = query.limit(limit)
-    return await query
+        return list(query[offset : offset + limit])
+    if offset:
+        return list(query[offset:])
+    return list(query)
 
 
-async def get_counterparty(
-    organization: Organization, counterparty_id: UUID
-) -> Counterparty | None:
-    return await Counterparty.get_or_none(id=counterparty_id, organization=organization)
+def get_counterparty(organization: Organization, counterparty_id: UUID) -> Counterparty | None:
+    return Counterparty.objects.filter(id=counterparty_id, organization=organization).first()
 
 
-async def save_counterparty(
+def save_counterparty(
     *,
     organization: Organization,
     counterparty_id: UUID | None = None,
@@ -106,10 +106,12 @@ async def save_counterparty(
         is_supplier=is_supplier,
     )
     if normalized_tax_id:
-        duplicate_query = Counterparty.filter(organization=organization, tax_id=normalized_tax_id)
+        duplicate_query = Counterparty.objects.filter(
+            organization=organization, tax_id=normalized_tax_id
+        )
         if counterparty_id is not None:
             duplicate_query = duplicate_query.exclude(id=counterparty_id)
-        if await duplicate_query.exists():
+        if duplicate_query.exists():
             raise ValueError("Já existe um contato com este CPF/CNPJ nesta organização.")
 
     values = {
@@ -140,24 +142,24 @@ async def save_counterparty(
 
     try:
         if counterparty_id is None:
-            return await Counterparty.create(organization=organization, **values)
-        contact = await Counterparty.get_or_none(id=counterparty_id, organization=organization)
+            return Counterparty.objects.create(organization=organization, **values)
+        contact = Counterparty.objects.filter(id=counterparty_id, organization=organization).first()
         if contact is None:
             raise ValueError("Contato não encontrado nesta organização.")
         for key, value in values.items():
             setattr(contact, key, value)
-        await contact.save()
+        contact.save()
         return contact
     except IntegrityError as exc:
         raise ValueError("Já existe um contato com estes dados nesta organização.") from exc
 
 
-async def set_counterparty_active(
+def set_counterparty_active(
     organization: Organization, counterparty_id: UUID, is_active: bool
 ) -> Counterparty:
-    contact = await Counterparty.get_or_none(id=counterparty_id, organization=organization)
+    contact = Counterparty.objects.filter(id=counterparty_id, organization=organization).first()
     if contact is None:
         raise ValueError("Contato não encontrado nesta organização.")
     contact.is_active = is_active
-    await contact.save(update_fields=["is_active"])
+    contact.save(update_fields=["is_active"])
     return contact

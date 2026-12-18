@@ -2,8 +2,7 @@
 
 from uuid import UUID
 
-from tortoise.exceptions import IntegrityError
-from tortoise.transactions import in_transaction
+from django.db import IntegrityError, transaction
 
 from fincore.application.identity import password_hasher, validate_password
 from fincore.infrastructure.models import Membership, Organization, User
@@ -39,15 +38,15 @@ def _validate_role(role: str) -> str:
     return role
 
 
-async def list_members(organization: Organization) -> list[Membership]:
-    return (
-        await Membership.filter(organization=organization)
+def list_members(organization: Organization) -> list[Membership]:
+    return list(
+        Membership.objects.filter(organization=organization)
         .select_related("user")
         .order_by("-is_active", "user__full_name")
     )
 
 
-async def add_member(
+def add_member(
     organization: Organization, full_name: str, email: str, password: str, role: str
 ) -> Membership:
     """Cria um usuário já vinculado à organização com o perfil escolhido.
@@ -60,22 +59,23 @@ async def add_member(
     _validate_role(role)
     if not full_name or len(full_name) > 160 or "@" not in email or len(email) > 254:
         raise ValueError("Informe nome e e-mail válidos.")
-    async with in_transaction():
-        user = await User.get_or_none(email=email)
+    with transaction.atomic():
+        user = User.objects.filter(email=email).first()
         if user is None:
             validate_password(password, email=email, full_name=full_name)
-            user = await User.create(
+            user = User.objects.create(
                 email=email, full_name=full_name, password_hash=password_hasher.hash(password)
             )
         try:
-            return await Membership.create(user=user, organization=organization, role=role)
+            with transaction.atomic():
+                return Membership.objects.create(user=user, organization=organization, role=role)
         except IntegrityError:
             raise ValueError("Esta pessoa já é membro da organização.") from None
 
 
-async def _member_for_update(organization: Organization, membership_id: UUID) -> Membership:
+def _member_for_update(organization: Organization, membership_id: UUID) -> Membership:
     member = (
-        await Membership.filter(id=membership_id, organization=organization)
+        Membership.objects.filter(id=membership_id, organization=organization)
         .select_for_update()
         .first()
     )
@@ -84,40 +84,36 @@ async def _member_for_update(organization: Organization, membership_id: UUID) ->
     return member
 
 
-async def _ensure_another_owner(organization: Organization, member: Membership) -> None:
+def _ensure_another_owner(organization: Organization, member: Membership) -> None:
     if member.role != "owner" or not member.is_active:
         return
-    others = (
-        await Membership.filter(organization=organization, role="owner", is_active=True)
+    others = list(
+        Membership.objects.filter(organization=organization, role="owner", is_active=True)
         .exclude(id=member.id)
         .select_for_update()
-        .count()
+        .values_list("id", flat=True)
     )
-    if others == 0:
+    if not others:
         raise ValueError("A organização precisa manter pelo menos um proprietário ativo.")
 
 
-async def change_member_role(
-    organization: Organization, membership_id: UUID, role: str
-) -> Membership:
+def change_member_role(organization: Organization, membership_id: UUID, role: str) -> Membership:
     _validate_role(role)
-    async with in_transaction():
-        member = await _member_for_update(organization, membership_id)
+    with transaction.atomic():
+        member = _member_for_update(organization, membership_id)
         if role != "owner":
-            await _ensure_another_owner(organization, member)
+            _ensure_another_owner(organization, member)
         member.role = role
-        await member.save(update_fields=["role"])
+        member.save(update_fields=["role"])
         return member
 
 
-async def set_member_active(
-    organization: Organization, membership_id: UUID, active: bool
-) -> Membership:
+def set_member_active(organization: Organization, membership_id: UUID, active: bool) -> Membership:
     """Ativa/desativa o acesso; o vínculo e o histórico de auditoria são preservados."""
-    async with in_transaction():
-        member = await _member_for_update(organization, membership_id)
+    with transaction.atomic():
+        member = _member_for_update(organization, membership_id)
         if not active:
-            await _ensure_another_owner(organization, member)
+            _ensure_another_owner(organization, member)
         member.is_active = active
-        await member.save(update_fields=["is_active"])
+        member.save(update_fields=["is_active"])
         return member

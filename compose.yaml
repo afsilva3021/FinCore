@@ -39,7 +39,7 @@ services:
     command:
       - sh
       - -c
-      - tortoise -c fincore.config.database.TORTOISE_ORM migrate && fincore-setup-app-db-role
+      - python manage.py migrate --noinput && fincore-setup-app-db-role
     environment:
       POSTGRES_HOST: db
       POSTGRES_PORT: "5432"

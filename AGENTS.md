@@ -12,11 +12,11 @@ Leia o `README.md` e os arquivos em `docs/` antes de trabalhar. O README atual l
 
 - **Linguagem:** Python, versão estável compatível com as dependências escolhidas; fixar a versão em `.python-version` e `pyproject.toml`.
 - **Dependências e execução:** `uv`, com lockfile (`uv.lock`).
-- **Servidor HTTP / framework:** Robyn.
-- **Banco de dados:** PostgreSQL via Docker Compose.
-- **ORM:** Tortoise ORM, com solução de migrations compatível com as versões **efetivamente instaladas**. Verificar os comandos disponíveis antes de documentá-los ou executá-los.
-- **Interface:** React + Inertia.js (aprovado em 2026-12-06) sobre o Robyn, com Bootstrap e CSS próprios; build com Vite e npm (`frontend/package-lock.json`). O Robyn continua dono de rotas, sessão, CSRF, autorização e regras; o React só recebe props. Não introduzir Vue, Next.js, Django, FastAPI, Flask, SPA com API própria para a interface ou outros frameworks sem justificativa aprovada.
-- **Testes:** pytest e httpx; testes de persistência usam PostgreSQL de teste isolado.
+- **Servidor HTTP / framework:** Django 6 (servido por Gunicorn + WhiteNoise).
+- **Banco de dados:** PostgreSQL via Docker Compose (`psycopg` 3).
+- **ORM:** Django ORM, com migrations nativas (`python manage.py makemigrations` / `migrate`).
+- **Interface:** React + Inertia.js sobre o Django, com Bootstrap e CSS próprios; build com Vite e npm (`frontend/package-lock.json`). O Django continua dono de rotas, sessão, CSRF, autorização e regras; o React só recebe props. Não introduzir Vue, Next.js, FastAPI, Flask, SPA com API própria para a interface ou outros frameworks sem justificativa aprovada.
+- **Testes:** pytest e `django.test.Client`; testes de persistência usam PostgreSQL de teste isolado.
 - **Qualidade:** tipagem Python, lint/format configurados e CI, preferencialmente com Ruff.
 
 Prefira bibliotecas mantidas e necessárias. Registre decisões e alterações de dependência. Não adicione infraestrutura distribuída (filas, microsserviços etc.) sem necessidade demonstrada.

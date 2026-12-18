@@ -42,7 +42,7 @@ jobs:
       - run: uv sync --locked
       - run: uv run ruff check .
       - run: uv run ruff format --check .
-      - run: uv run tortoise -c fincore.config.database.TORTOISE_ORM migrate
+      - run: uv run python manage.py migrate --noinput
       - run: uv run pytest
       - name: Testes com o usuário restrito do banco (o mesmo do container app)
         env:

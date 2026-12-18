@@ -21,19 +21,18 @@ class StubClient:
         assert kwargs["timeout"] == 5.0
         assert kwargs["follow_redirects"] is False
 
-    async def __aenter__(self):
+    def __enter__(self):
         return self
 
-    async def __aexit__(self, *_):
+    def __exit__(self, *_):
         return None
 
-    async def get(self, url):
+    def get(self, url):
         assert url == "https://viacep.com.br/ws/01001000/json/"
         return StubResponse(self.payload)
 
 
-@pytest.mark.asyncio
-async def test_lookup_cep_returns_normalized_address(monkeypatch):
+def test_lookup_cep_returns_normalized_address(monkeypatch):
     StubClient.payload = {
         "cep": "01001-000",
         "logradouro": "Praça da Sé",
@@ -41,8 +40,8 @@ async def test_lookup_cep_returns_normalized_address(monkeypatch):
         "localidade": "São Paulo",
         "uf": "sp",
     }
-    monkeypatch.setattr(cep_lookup.httpx, "AsyncClient", StubClient)
-    assert await cep_lookup.lookup_cep("01001-000") == {
+    monkeypatch.setattr(cep_lookup.httpx, "Client", StubClient)
+    assert cep_lookup.lookup_cep("01001-000") == {
         "postal_code": "01001-000",
         "street": "Praça da Sé",
         "district": "Sé",
@@ -51,12 +50,11 @@ async def test_lookup_cep_returns_normalized_address(monkeypatch):
     }
 
 
-@pytest.mark.asyncio
-async def test_lookup_cep_rejects_invalid_and_unknown_cep(monkeypatch):
+def test_lookup_cep_rejects_invalid_and_unknown_cep(monkeypatch):
     with pytest.raises(cep_lookup.CepLookupError, match="oito dígitos"):
-        await cep_lookup.lookup_cep("123")
+        cep_lookup.lookup_cep("123")
 
     StubClient.payload = {"erro": True}
-    monkeypatch.setattr(cep_lookup.httpx, "AsyncClient", StubClient)
+    monkeypatch.setattr(cep_lookup.httpx, "Client", StubClient)
     with pytest.raises(cep_lookup.CepLookupError, match="não encontrado"):
-        await cep_lookup.lookup_cep("01001000")
+        cep_lookup.lookup_cep("01001000")

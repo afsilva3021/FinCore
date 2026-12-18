@@ -1,7 +1,6 @@
-"""Adaptador do protocolo Inertia.js (v3) para o Robyn.
+"""Adaptador do protocolo Inertia.js (v3) para o Django.
 
-O Inertia não tem adaptador oficial para Python/Robyn; este módulo implementa o protocolo
-documentado em https://inertiajs.com/the-protocol:
+Este módulo implementa o protocolo documentado em https://inertiajs.com/the-protocol:
 
 - primeira visita: HTML completo com o objeto da página num ``<script type="application/json">``
   (não executável, compatível com a CSP sem ``unsafe-inline``) e os assets do Vite;
@@ -20,10 +19,9 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlencode
 
-from jinja2 import Environment, FileSystemLoader, select_autoescape
-from robyn import Request, Response
+from django.http import HttpRequest, HttpResponse
+from django.template.loader import render_to_string
 
 logger = logging.getLogger("fincore.inertia")
 
@@ -33,11 +31,6 @@ MANIFEST_PATH = BUILD_DIR / ".vite" / "manifest.json"
 BUILD_URL = "/static/build/"
 ENTRY_POINT = "src/main.jsx"
 ROOT_ELEMENT_ID = "app"
-
-_root_env = Environment(
-    loader=FileSystemLoader(ROOT_DIR / "templates"),
-    autoescape=select_autoescape(["html", "xml"]),
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,36 +93,33 @@ def load_assets(manifest_path: Path = MANIFEST_PATH) -> Assets:
     return assets
 
 
-def request_url(request: Request) -> str:
+def request_url(request: HttpRequest) -> str:
     """Caminho e query string da requisição, como o navegador os vê."""
-    path = request.url.path or "/"
-    pairs = list(request.query_params.multi_items())
-    return f"{path}?{urlencode(pairs)}" if pairs else path
+    return request.get_full_path() or "/"
 
 
-def is_inertia_request(request: Request) -> bool:
-    return (request.headers.get("x-inertia") or "").lower() == "true"
+def is_inertia_request(request: HttpRequest) -> bool:
+    return (request.headers.get("X-Inertia") or "").lower() == "true"
 
 
-def version_conflict(request: Request) -> Response | None:
+def version_conflict(request: HttpRequest) -> HttpResponse | None:
     """Assets novos publicados: pede ao cliente uma visita completa (409 + X-Inertia-Location)."""
-    if request.method.upper() != "GET" or not is_inertia_request(request):
+    if (request.method or "").upper() != "GET" or not is_inertia_request(request):
         return None
-    client_version = request.headers.get("x-inertia-version")
+    client_version = request.headers.get("X-Inertia-Version")
     if client_version is None or client_version == load_assets().version:
         return None
-    return Response(
-        status_code=409,
-        headers={"X-Inertia-Location": request_url(request), "Vary": "X-Inertia"},
-        description="",
-    )
+    response = HttpResponse("", status=409)
+    response["X-Inertia-Location"] = request_url(request)
+    response["Vary"] = "X-Inertia"
+    return response
 
 
-def _partial_props(request: Request, component: str, props: dict[str, object]) -> dict:
-    if request.headers.get("x-inertia-partial-component") != component:
+def _partial_props(request: HttpRequest, component: str, props: dict[str, object]) -> dict:
+    if request.headers.get("X-Inertia-Partial-Component") != component:
         return props
-    only = request.headers.get("x-inertia-partial-data")
-    except_ = request.headers.get("x-inertia-partial-except")
+    only = request.headers.get("X-Inertia-Partial-Data")
+    except_ = request.headers.get("X-Inertia-Partial-Except")
     if only:
         wanted = {name.strip() for name in only.split(",")} | {"errors"}
         props = {key: value for key, value in props.items() if key in wanted}
@@ -150,7 +140,7 @@ def _json_for_script(data: object) -> str:
 
 
 def page_object(
-    request: Request, component: str, props: dict[str, object], url: str | None = None
+    request: HttpRequest, component: str, props: dict[str, object], url: str | None = None
 ) -> dict[str, object]:
     return {
         "component": component,
@@ -163,40 +153,37 @@ def page_object(
 
 
 def render(
-    request: Request,
+    request: HttpRequest,
     component: str,
     props: dict[str, object],
     *,
     status: int = 200,
     url: str | None = None,
     body_class: str = "",
-) -> Response:
+) -> HttpResponse:
     """Resposta Inertia: JSON para visitas do cliente, HTML completo na primeira visita."""
     page = page_object(request, component, props, url)
     if is_inertia_request(request):
-        return Response(
-            status_code=status,
-            headers={
-                "Content-Type": "application/json; charset=utf-8",
-                "X-Inertia": "true",
-                "Vary": "X-Inertia",
-                "Cache-Control": "no-store",
-            },
-            description=json.dumps(page, ensure_ascii=False),
+        response = HttpResponse(
+            json.dumps(page, ensure_ascii=False),
+            status=status,
+            content_type="application/json; charset=utf-8",
         )
+        response["X-Inertia"] = "true"
+        response["Vary"] = "X-Inertia"
+        response["Cache-Control"] = "no-store"
+        return response
     assets = load_assets()
-    html = _root_env.get_template("app.html").render(
-        page_json=_json_for_script(page),
-        element_id=ROOT_ELEMENT_ID,
-        assets=assets,
-        body_class=body_class,
-    )
-    return Response(
-        status_code=status,
-        headers={
-            "Content-Type": "text/html; charset=utf-8",
-            "Vary": "X-Inertia",
-            "Cache-Control": "no-store",
+    html = render_to_string(
+        "app.html",
+        {
+            "page_json": _json_for_script(page),
+            "element_id": ROOT_ELEMENT_ID,
+            "assets": assets,
+            "body_class": body_class,
         },
-        description=html,
     )
+    response = HttpResponse(html, status=status, content_type="text/html; charset=utf-8")
+    response["Vary"] = "X-Inertia"
+    response["Cache-Control"] = "no-store"
+    return response

@@ -4,7 +4,6 @@ Uma organização B autenticada tenta ler e alterar registros da organização A
 IDs reais de A. Nenhuma tentativa pode revelar dados de A nem alterar o estado de A.
 """
 
-import asyncio
 import json
 import os
 from datetime import date
@@ -12,17 +11,13 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
-import pytest_asyncio
-from robyn.testing import TestClient as RobynTestClient
-from tortoise import Tortoise
+from http_testing import AppTestClient
 
-from fincore.app import app
 from fincore.application.accounting import create_journal_entry
 from fincore.application.counterparties import save_counterparty
 from fincore.application.finance import create_account, create_movement
 from fincore.application.identity import register_user
 from fincore.application.titles import create_titles
-from fincore.config.database import TORTOISE_ORM
 from fincore.infrastructure.models import (
     Counterparty,
     FinancialAccount,
@@ -46,30 +41,23 @@ PASSWORD = "Cavalo-Bateria-42"
 SECRET_NAME = f"Segredo-{uuid4().hex[:8]}"
 
 
-@pytest_asyncio.fixture(autouse=True)
-async def database_context() -> None:
-    await Tortoise.init(config=TORTOISE_ORM, _enable_global_fallback=True)
-    yield
-    await Tortoise.close_connections()
-
-
-async def _organization(label: str):
-    user = await register_user(
+def _organization(label: str):
+    user = register_user(
         f"Pessoa {label}",
         f"isolamento-{label.replace(' ', '').lower()}-{uuid4().hex}@example.test",
         PASSWORD,
         label,
     )
-    membership = await Membership.get(user=user)
-    return user, membership, await membership.organization
+    membership = Membership.objects.get(user=user)
+    return user, membership, membership.organization
 
 
-async def _seed_organization_a():
-    user, _, organization = await _organization("Org A")
-    account = await create_account(organization, user, SECRET_NAME, "bank", Decimal("100.00"))
+def _seed_organization_a():
+    user, _, organization = _organization("Org A")
+    account = create_account(organization, user, SECRET_NAME, "bank", Decimal("100.00"))
 
-    async def movement(settled: bool) -> FinancialTransaction:
-        return await create_movement(
+    def movement(settled: bool) -> FinancialTransaction:
+        return create_movement(
             organization=organization,
             user=user,
             operation_key=uuid4(),
@@ -83,9 +71,9 @@ async def _seed_organization_a():
             settled=settled,
         )
 
-    open_movement = await movement(False)
-    settled_movement = await movement(True)
-    (title,) = await create_titles(
+    open_movement = movement(False)
+    settled_movement = movement(True)
+    (title,) = create_titles(
         organization=organization,
         user=user,
         title_type="receivable",
@@ -101,14 +89,14 @@ async def _seed_organization_a():
         payment_terms="cash",
         installment_count=1,
     )
-    contact = await save_counterparty(
+    contact = save_counterparty(
         organization=organization,
         person_type="company",
         name=f"{SECRET_NAME} contato",
         is_customer=True,
     )
-    analytic = await LedgerAccount.filter(organization=organization, is_synthetic=False).limit(2)
-    draft = await create_journal_entry(
+    analytic = list(LedgerAccount.objects.filter(organization=organization, is_synthetic=False)[:2])
+    draft = create_journal_entry(
         organization=organization,
         user=user,
         idempotency_key=uuid4(),
@@ -119,7 +107,7 @@ async def _seed_organization_a():
             (analytic[1].id, Decimal("0.00"), Decimal("10.00")),
         ],
     )
-    statement = await ImportedStatementTransaction.create(
+    statement = ImportedStatementTransaction.objects.create(
         organization=organization,
         account=account,
         external_id=f"FIT-{uuid4().hex}",
@@ -139,39 +127,44 @@ async def _seed_organization_a():
     }
 
 
-async def _snapshot(seed: dict) -> dict:
+def _snapshot(seed: dict) -> dict:
     organization = seed["organization"]
     return {
-        "accounts": await FinancialAccount.filter(organization=organization).values(
-            "id", "name", "is_active", "opening_balance"
+        "accounts": list(
+            FinancialAccount.objects.filter(organization=organization).values(
+                "id", "name", "is_active", "opening_balance"
+            )
         ),
-        "transactions": await FinancialTransaction.filter(organization=organization)
-        .order_by("id")
-        .values("id", "status", "amount", "description"),
-        "titles": await FinancialTitle.filter(organization=organization).values("id", "status"),
-        "contacts": await Counterparty.filter(organization=organization).values(
-            "id", "name", "is_active"
+        "transactions": list(
+            FinancialTransaction.objects.filter(organization=organization)
+            .order_by("id")
+            .values("id", "status", "amount", "description")
         ),
-        "journals": await JournalEntry.filter(organization=organization)
-        .order_by("id")
-        .values("id", "status", "description"),
-        "journal_lines": await JournalEntryLine.filter(
+        "titles": list(
+            FinancialTitle.objects.filter(organization=organization).values("id", "status")
+        ),
+        "contacts": list(
+            Counterparty.objects.filter(organization=organization).values("id", "name", "is_active")
+        ),
+        "journals": list(
+            JournalEntry.objects.filter(organization=organization)
+            .order_by("id")
+            .values("id", "status", "description")
+        ),
+        "journal_lines": JournalEntryLine.objects.filter(
             journal_entry__organization=organization
         ).count(),
-        "matches": await ReconciliationMatch.filter(
+        "matches": ReconciliationMatch.objects.filter(
             statement_transaction__organization=organization
         ).count(),
     }
 
 
-@pytest.mark.asyncio
-async def test_another_organization_cannot_read_or_change_any_record_by_id() -> None:
-    seed = await _seed_organization_a()
-    intruder, intruder_membership, intruder_org = await _organization("Org B")
-    intruder_account = await create_account(
-        intruder_org, intruder, "Conta B", "bank", Decimal("0.00")
-    )
-    before = await _snapshot(seed)
+def test_another_organization_cannot_read_or_change_any_record_by_id() -> None:
+    seed = _seed_organization_a()
+    intruder, intruder_membership, intruder_org = _organization("Org B")
+    intruder_account = create_account(intruder_org, intruder, "Conta B", "bank", Decimal("0.00"))
+    before = _snapshot(seed)
 
     token = uuid4().hex
     session = serializer.dumps(
@@ -238,14 +231,14 @@ async def test_another_organization_cannot_read_or_change_any_record_by_id() -> 
             json.dumps({"operation_key": str(uuid4()), "reversed_at": today}),
         ),
     ]
-    client = RobynTestClient(app)
+    client = AppTestClient()
     for method, path, headers, body in attempts:
         if method == "get":
-            response = await asyncio.to_thread(client.get, path, headers=headers)
+            response = client.get(path, headers=headers)
         else:
             payload = body if headers is api else f"csrf={token}&{body}"
-            response = await asyncio.to_thread(client.post, path, headers=headers, body=payload)
+            response = client.post(path, headers=headers, body=payload)
         assert SECRET_NAME not in response.text, f"{path} revelou dados da organização A"
         assert response.status_code != 500, f"{path} quebrou com 500"
 
-    assert await _snapshot(seed) == before
+    assert _snapshot(seed) == before

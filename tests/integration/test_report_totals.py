@@ -4,8 +4,6 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
-import pytest_asyncio
-from tortoise import Tortoise
 
 from fincore.application.finance import (
     create_account,
@@ -15,7 +13,6 @@ from fincore.application.finance import (
 )
 from fincore.application.identity import register_user
 from fincore.application.reports import realized_totals, transaction_report
-from fincore.config.database import TORTOISE_ORM
 from fincore.infrastructure.models import FinancialTransaction, Membership
 
 pytestmark = pytest.mark.skipif(
@@ -24,28 +21,20 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest_asyncio.fixture(autouse=True)
-async def database_context() -> None:
-    await Tortoise.init(config=TORTOISE_ORM, _enable_global_fallback=True)
-    yield
-    await Tortoise.close_connections()
-
-
-@pytest.mark.asyncio
-async def test_reversals_net_out_of_income_and_expense_totals() -> None:
+def test_reversals_net_out_of_income_and_expense_totals() -> None:
     suffix = uuid4().hex
-    user = await register_user(
+    user = register_user(
         "Relatório", f"relatorio-{suffix}@example.test", "senha-relatorio-123", "Org Relatório"
     )
-    membership = await Membership.filter(user=user).first()
+    membership = Membership.objects.filter(user=user).first()
     assert membership is not None
-    organization = await membership.organization
+    organization = membership.organization
     today = date.today()
-    cash = await create_account(organization, user, "Caixa", "cash", Decimal("0.00"))
-    reserve = await create_account(organization, user, "Reserva", "bank", Decimal("0.00"))
+    cash = create_account(organization, user, "Caixa", "cash", Decimal("0.00"))
+    reserve = create_account(organization, user, "Reserva", "bank", Decimal("0.00"))
 
-    async def movement(kind: str, amount: str) -> FinancialTransaction:
-        return await create_movement(
+    def movement(kind: str, amount: str) -> FinancialTransaction:
+        return create_movement(
             organization=organization,
             user=user,
             operation_key=uuid4(),
@@ -59,13 +48,13 @@ async def test_reversals_net_out_of_income_and_expense_totals() -> None:
             settled=True,
         )
 
-    income = await movement("income", "1000.00")
-    await movement("income", "250.00")
-    expense = await movement("expense", "300.00")
-    await movement("expense", "40.00")
-    await reverse_movement(organization, user, income.id, uuid4(), today)
-    await reverse_movement(organization, user, expense.id, uuid4(), today)
-    transfer_id = await create_transfer(
+    income = movement("income", "1000.00")
+    movement("income", "250.00")
+    expense = movement("expense", "300.00")
+    movement("expense", "40.00")
+    reverse_movement(organization, user, income.id, uuid4(), today)
+    reverse_movement(organization, user, expense.id, uuid4(), today)
+    transfer_id = create_transfer(
         organization=organization,
         user=user,
         operation_key=uuid4(),
@@ -75,12 +64,12 @@ async def test_reversals_net_out_of_income_and_expense_totals() -> None:
         description="Transferência",
         competence_date=today,
     )
-    transfer_out = await FinancialTransaction.get(
+    transfer_out = FinancialTransaction.objects.get(
         transfer_id=transfer_id, transaction_type="transfer_out"
     )
-    await reverse_movement(organization, user, transfer_out.id, uuid4(), today)
+    reverse_movement(organization, user, transfer_out.id, uuid4(), today)
 
     # Sem a correção: receitas 1250 + 300 (estorno da despesa) e despesas 340 + 1000.
-    assert await realized_totals(organization) == (Decimal("250.00"), Decimal("40.00"))
-    _, report_income, report_expenses = await transaction_report(organization, today, today)
+    assert realized_totals(organization) == (Decimal("250.00"), Decimal("40.00"))
+    _, report_income, report_expenses = transaction_report(organization, today, today)
     assert (report_income, report_expenses) == (Decimal("250.00"), Decimal("40.00"))

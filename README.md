@@ -1,6 +1,6 @@
 # FinCore
 
-FinCore é uma aplicação web financeira e contábil completa em português (pt-BR). A interface é feita em React com [Inertia.js](https://inertiajs.com/) e Bootstrap: o Robyn continua dono das rotas, da sessão, do CSRF e das regras, e entrega a cada página um componente React com seus dados (props), sem uma API separada para a interface. O backend é Python + Robyn + Tortoise ORM e PostgreSQL. A API JSON versionada (`/api/v1`) atende integrações; não substitui a interface.
+FinCore é uma aplicação web financeira e contábil completa em português (pt-BR). A interface é feita em React com [Inertia.js](https://inertiajs.com/) e Bootstrap: o **Django** continua dono das rotas, da sessão, do CSRF e das regras, e entrega a cada página um componente React com seus dados (props), sem uma API separada para a interface. O backend é **Python + Django + PostgreSQL** (servido por Gunicorn e WhiteNoise). A API JSON versionada (`/api/v1`) atende integrações; não substitui a interface.
 
 Este README serve como visão de produto e guia reproduzível para desenvolvedores e agentes de código. Leia também [AGENTS.md](AGENTS.md), que define invariantes e o fluxo obrigatório de implementação, e `docs/`, que contém contratos e decisões detalhados.
 
@@ -33,16 +33,12 @@ As telas usam a organização fictícia criada por `fincore-seed-demo`.
 
 ### Como a interface funciona (Inertia + React)
 
-1. Primeira visita: o Robyn responde HTML com `templates/app.html`, que carrega o bundle do Vite e traz o objeto da página (`component`, `props`, `url`, `version`) num `<script type="application/json">`.
-2. Cliques em links e envios de formulário: o cliente Inertia faz a requisição com `X-Inertia: true` e o Robyn devolve só o JSON da próxima página; o React troca o componente sem recarregar.
+1. Primeira visita: o Django responde HTML com `templates/app.html`, que carrega o bundle do Vite e traz o objeto da página (`component`, `props`, `url`, `version`) num `<script type="application/json">`.
+2. Cliques em links e envios de formulário: o cliente Inertia faz a requisição com `X-Inertia: true` e o Django devolve só o JSON da próxima página; o React troca o componente sem recarregar.
 3. Escritas continuam `POST` com sessão e CSRF. Sucesso → `303` para a listagem; erro de regra → mesma página com `props.errors.form` e status 400, mantendo o formulário preenchido.
 4. Assets novos publicados (versão do manifesto diferente) → `409` com `X-Inertia-Location`, e o navegador recarrega a página inteira.
 
-O protocolo foi implementado em `src/fincore/presentation/inertia.py` porque não existe adaptador oficial para Robyn; a decisão está em [docs/decisions.md](docs/decisions.md).
-
-### Por que Robyn?
-
-O Robyn é um framework web Python com servidor em Rust, assíncrono e com poucas camadas. Foi escolhido para estudar como montar sessão, CSRF, autorização, middleware e paginação sem a "mágica" de um framework completo — o que fica visível em `presentation/web.py` — mantendo desempenho alto. O custo é um ecossistema menor que o de FastAPI ou Django; por isso a especificação OpenAPI é escrita à mão em `docs/openapi.yaml`.
+O protocolo foi implementado em `src/fincore/presentation/inertia.py`; a decisão está em [docs/decisions.md](docs/decisions.md).
 
 ## Estado atual
 
@@ -50,7 +46,7 @@ O Robyn é um framework web Python com servidor em Rust, assíncrono e com pouca
 - PostgreSQL de desenvolvimento: `127.0.0.1:5433`, banco `fincore`.
 - PostgreSQL de teste: `127.0.0.1:5434`, banco `fincore_test`.
 - Verificação: `GET /health` responde `{"status":"ok","database":"connected"}` quando o banco está acessível.
-- Migrations versionadas até `0018`; migrations são aditivas e preservam registros. Depois de atualizar o repositório, rode `migrate` antes de subir a aplicação (veja [Migrations](#migrations-e-preservação-dos-dados)).
+- Migrations gerenciadas pelo Django (`python manage.py migrate`). Depois de atualizar o repositório, rode `migrate` antes de subir a aplicação (veja [Migrations](#migrations-e-preservação-dos-dados)).
 - Não há dados de demonstração na visão geral. Os dados exibidos vêm da organização autenticada.
 - Pix, boletos, cartões, webhooks e Open Finance são somente simuladores locais. Não enviam pagamentos nem acessam provedores.
 - A integração CNAB não possui parser ativo. Existe apenas um contrato para conectar adapters de banco, padrão e versão de layout explicitamente escolhidos.
@@ -62,6 +58,7 @@ Registro resumido do que mudou; o detalhe validado fica em [docs/progress.md](do
 
 | Data | Mudança |
 |---|---|
+| 2026-12-18 | **Migração completa para Django:** backend migrado de Robyn + Tortoise ORM + Jinja2 para **Django 6 + psycopg 3 + Gunicorn + WhiteNoise**, mantendo 100% do front-end em React 19 + Inertia.js, os 16 modelos com todas as 17 `CHECK` constraints em migrations nativas do Django (`manage.py migrate`), a camada pura `domain/`, o contrato exato de `/api/v1` e todos os testes (175 testes Python em PostgreSQL + 25 testes de front-end, inclusive sob usuário restrito sem DDL). |
 | 2026-12-07 | **Pronto para VPS:** `compose.prod.yaml` com Caddy (HTTPS automático do Let's Encrypt, HTTP→HTTPS, compressão, cache longo dos assets) e logs rotacionados; `APP_ENV=production` recusa subir sem HTTPS, proxy confiável ou com senhas de exemplo; `TRUSTED_PROXIES` aceita CIDR; cadastro público desligável (`ALLOW_REGISTRATION`, fechado em produção) com o comando `fincore-create-owner`; `scripts/init-production-env.py`, `scripts/backup.sh` (dump verificado + retenção) e `scripts/deploy.sh`. Guia em [docs/deploy.md](docs/deploy.md). Testes de integração da migração para React executados: 165 passaram. |
 | 2026-12-06 | Interface migrada de templates Jinja + JavaScript avulso para **React 19 + Inertia.js** sobre o Robyn (adaptador próprio em `presentation/inertia.py`, páginas em `frontend/src/pages/`, build com Vite em `static/build`). Rotas, sessão, CSRF (agora também pelo cabeçalho `X-CSRF-Token`), perfis e regras não mudaram; dinheiro continua `Decimal` no servidor e texto decimal nas props. Bootstrap e Font Awesome passam a vir do bundle, sem CDN, e a CSP perdeu as origens `cdn.jsdelivr.net` e `cdnjs`. Node.js passa a ser pré-requisito de build. Melhoria: a paginação de títulos preserva busca e período. |
 | 2026-11-06 | Sugestão de categoria por aprendizado com o histórico (Naive Bayes, sem serviço externo), comando `fincore-seed-demo`, screenshots no README e ações de escrita escondidas para o perfil somente leitura. Correção: o painel "Saldos por conta" da visão geral sempre dizia "Nenhuma conta cadastrada" (a rota não enviava os saldos ao template); o perfil exibia "Administrador" fixo. |
@@ -85,27 +82,27 @@ Registro resumido do que mudou; o detalhe validado fica em [docs/progress.md](do
 | Camada | Tecnologia / localização |
 |---|---|
 | Runtime e dependências | Python 3.14, `uv`, `pyproject.toml`, `uv.lock` |
-| HTTP e páginas | Robyn, rotas em `src/fincore/presentation/routes/`; adaptador Inertia em `presentation/inertia.py` e template raiz `templates/app.html` |
+| HTTP e páginas | Django 6 + Gunicorn + WhiteNoise; rotas em `src/fincore/presentation/routes/`, URLs em `config/urls.py`, middlewares em `presentation/middleware.py`, adaptador Inertia em `presentation/inertia.py` e template raiz `templates/app.html` |
 | Interface | React 19 + `@inertiajs/react`, Bootstrap 5 e Font Awesome via npm, código em `frontend/src/`, build com Vite para `static/build/` |
 | Aplicação | Casos de uso em `src/fincore/application/` |
-| Persistência | PostgreSQL 16, Tortoise ORM e migrations em `src/fincore/infrastructure/` |
-| Execução | Docker Compose com containers separados para aplicação, migrations e banco; `uv run fincore` para desenvolvimento |
-| Qualidade | pytest, httpx, Ruff; `node --test` para o front-end (funções e renderização de todas as páginas) |
+| Persistência | PostgreSQL 16, Django ORM (`psycopg` 3) e migrations nativas em `src/fincore/infrastructure/migrations/` |
+| Execução | Docker Compose com containers separados para aplicação, migrations e banco; `uv run fincore` ou `uv run python manage.py runserver` para desenvolvimento |
+| Qualidade | pytest, `django.test.Client`, Ruff; `node --test` para o front-end (funções e renderização de todas as páginas) |
 
-É um **monólito modular em camadas**, com casos de uso no estilo *Transaction Script* e persistência *Active Record* via Tortoise ORM. As dependências seguem uma direção só:
+É um **monólito modular em camadas**, com casos de uso no estilo *Transaction Script* e persistência *Active Record* via Django ORM. As dependências seguem uma direção só:
 
 ```text
 presentation/routes  →  application (casos de uso + queries)  →  domain (regras puras)
                                      ↓
-                              infrastructure (models Tortoise, migrations, ViaCEP)
+                              infrastructure (models Django, migrations, ViaCEP)
 ```
 
-- **`domain/`** guarda as regras financeiras puras (dinheiro, parcelas, baixas, estados de título, partidas dobradas) e não importa Robyn, Tortoise nem outras camadas, então é testado em milissegundos sem banco.
+- **`domain/`** guarda as regras financeiras puras (dinheiro, parcelas, baixas, estados de título, partidas dobradas) e não importa Django nem outras camadas, então é testado em milissegundos sem banco.
 - **`application/`** busca os dados, aplica as regras do domínio dentro de transações e grava; `application/queries.py` concentra as leituras usadas pelas telas.
 - **`presentation/`** só traduz HTTP: lê formulários/JSON, chama a aplicação e responde com uma página Inertia (componente React + props serializadas em `presentation/props.py`). Rotas não consultam o ORM diretamente.
 - `tests/unit/test_architecture.py` verifica essas duas regras no código-fonte e falha se alguém as quebrar.
 
-Por que não Clean Architecture completa: com um ORM Active Record, separar entidades de domínio dos models exigiria duplicar cada entidade e um mapeador entre elas. A escolha foi isolar o que mais ganha com isso — as regras financeiras — e manter o resto simples. O arquivo de inicialização é `src/fincore/app.py`; não existe `app.py` na raiz. A aplicação web usa sessão assinada e cookies; formulários de alteração validam CSRF. Senhas são protegidas com Argon2id. Consultas financeiras são limitadas à organização da sessão.
+Por que não Clean Architecture completa: com um ORM Active Record, separar entidades de domínio dos models exigiria duplicar cada entidade e um mapeador entre elas. A escolha foi isolar o que mais ganha com isso — as regras financeiras — e manter o resto simples. O arquivo de inicialização é `src/fincore/app.py` (WSGI em `src/fincore/config/wsgi.py` e CLI Django em `manage.py`). A aplicação web usa sessão assinada e cookies; formulários de alteração validam CSRF. Senhas são protegidas com Argon2id. Consultas financeiras são limitadas à organização da sessão.
 
 ## Funcionalidades presentes
 

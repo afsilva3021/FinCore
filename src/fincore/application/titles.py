@@ -4,8 +4,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from tortoise.exceptions import IntegrityError
-from tortoise.transactions import in_transaction
+from django.db import IntegrityError, transaction
 
 from fincore.application.finance import _create_movement_journal
 from fincore.domain.money import MAX_AMOUNT, parse_brl, quantize_money
@@ -42,23 +41,25 @@ def parse_adjustment(value: str) -> Decimal:
     )
 
 
-async def _titles_for_operation_key(
+def _titles_for_operation_key(
     organization: Organization, operation_key: UUID
 ) -> list[FinancialTitle] | None:
     """Reenvio com a mesma chave devolve os títulos já criados, sem duplicar."""
-    first = await FinancialTitle.get_or_none(operation_key=operation_key)
+    first = FinancialTitle.objects.filter(operation_key=operation_key).first()
     if first is None:
         return None
     if first.organization_id != organization.id:
         raise ValueError("A chave de operação já foi usada.")
     if first.installment_group is None:
         return [first]
-    return await FinancialTitle.filter(
-        organization=organization, installment_group=first.installment_group
-    ).order_by("installment_number")
+    return list(
+        FinancialTitle.objects.filter(
+            organization=organization, installment_group=first.installment_group
+        ).order_by("installment_number")
+    )
 
 
-async def create_titles(
+def create_titles(
     *,
     organization: Organization,
     user: User,
@@ -92,7 +93,7 @@ async def create_titles(
     operation_key: UUID | None = None,
 ) -> list[FinancialTitle]:
     if operation_key is not None:
-        replay = await _titles_for_operation_key(organization, operation_key)
+        replay = _titles_for_operation_key(organization, operation_key)
         if replay is not None:
             return replay
     if title_type not in TITLE_TYPES:
@@ -114,21 +115,21 @@ async def create_titles(
     count = installment_count if payment_terms == "installment" else 1
     if count < 1 or count > 36 or (payment_terms == "installment" and count < 2):
         raise ValueError("O parcelamento deve ter entre 2 e 36 parcelas.")
-    account = await FinancialAccount.get_or_none(
+    account = FinancialAccount.objects.filter(
         id=account_id, organization=organization, is_active=True
-    )
+    ).first()
     if account is None:
         raise ValueError("Selecione uma conta financeira desta organização.")
     category = None
     transaction_type = "expense" if title_type == "payable" else "income"
     if category_id:
-        category = await Category.get_or_none(
+        category = Category.objects.filter(
             id=category_id,
             organization=organization,
             transaction_type=transaction_type,
             category_kind="analytic",
             is_active=True,
-        )
+        ).first()
         if category is None:
             raise ValueError("Selecione uma categoria analítica válida para este título.")
 
@@ -138,15 +139,15 @@ async def create_titles(
     group_id = uuid4() if count > 1 else None
     created: list[FinancialTitle] = []
     try:
-        async with in_transaction():
-            counterparty = await Counterparty.filter(
+        with transaction.atomic():
+            counterparty = Counterparty.objects.filter(
                 organization=organization,
                 name=name,
                 party_type=party_type,
             ).first()
             if counterparty is None and party_type in {"customer", "supplier"}:
                 role_field = "is_customer" if party_type == "customer" else "is_supplier"
-                counterparty = await Counterparty.filter(
+                counterparty = Counterparty.objects.filter(
                     organization=organization,
                     name=name,
                     party_type="other",
@@ -156,7 +157,7 @@ async def create_titles(
             if counterparty is not None and not counterparty.is_active:
                 raise ValueError("O contato selecionado está inativo.")
             if counterparty is None:
-                counterparty = await Counterparty.create(
+                counterparty = Counterparty.objects.create(
                     organization=organization,
                     name=name,
                     party_type=party_type,
@@ -172,7 +173,7 @@ async def create_titles(
                         f"{installment_description} ({installment_no}/{count})"
                     )
                 created.append(
-                    await FinancialTitle.create(
+                    FinancialTitle.objects.create(
                         operation_key=operation_key if installment_no == 1 else None,
                         organization=organization,
                         created_by=user,
@@ -209,17 +210,17 @@ async def create_titles(
     except IntegrityError:
         # Dois envios simultâneos com a mesma chave: o perdedor devolve o que o outro criou.
         if operation_key is not None:
-            replay = await _titles_for_operation_key(organization, operation_key)
+            replay = _titles_for_operation_key(organization, operation_key)
             if replay is not None:
                 return replay
         raise ValueError("Não foi possível cadastrar o contato relacionado.") from None
     return created
 
 
-async def title_balances(titles: list[FinancialTitle]) -> dict[UUID, Decimal]:
+def title_balances(titles: list[FinancialTitle]) -> dict[UUID, Decimal]:
     if not titles:
         return {}
-    settlements = await TitleSettlement.filter(title_id__in=[title.id for title in titles]).all()
+    settlements = list(TitleSettlement.objects.filter(title_id__in=[title.id for title in titles]))
     applied: dict[UUID, list[Decimal]] = {}
     for settlement in settlements:
         applied.setdefault(settlement.title_id, []).append(settlement.amount_applied)
@@ -228,7 +229,7 @@ async def title_balances(titles: list[FinancialTitle]) -> dict[UUID, Decimal]:
     }
 
 
-async def settle_title(
+def settle_title(
     *,
     organization: Organization,
     user: User,
@@ -245,7 +246,7 @@ async def settle_title(
     proof_reference: str = "",
     notes: str = "",
 ) -> TitleSettlement:
-    existing = await TitleSettlement.get_or_none(operation_key=operation_key)
+    existing = TitleSettlement.objects.filter(operation_key=operation_key).first()
     if existing:
         # Reenvio só devolve a baixa original se for do mesmo título e organização;
         # uma chave reaproveitada em outro contexto é conflito, nunca um vazamento.
@@ -257,17 +258,17 @@ async def settle_title(
     if payment_method not in PAYMENT_METHODS:
         raise ValueError("Selecione uma forma de pagamento válida.")
 
-    async with in_transaction():
+    with transaction.atomic():
         title = (
-            await FinancialTitle.filter(id=title_id, organization=organization)
+            FinancialTitle.objects.filter(id=title_id, organization=organization)
             .select_for_update()
             .first()
         )
         if title is None:
             raise ValueError("Título não encontrado nesta organização.")
         ensure_can_settle(title.status)
-        previous = await TitleSettlement.filter(title=title).values_list(
-            "amount_applied", flat=True
+        previous = list(
+            TitleSettlement.objects.filter(title=title).values_list("amount_applied", flat=True)
         )
         amounts = calculate_settlement(
             title_type=title.title_type,
@@ -278,13 +279,13 @@ async def settle_title(
             fine=fine,
             fees=fees,
         )
-        account = await FinancialAccount.get_or_none(
+        account = FinancialAccount.objects.filter(
             id=account_id, organization=organization, is_active=True
-        )
+        ).first()
         if account is None:
             raise ValueError("Selecione uma conta financeira válida para a baixa.")
-        category = await title.category if title.category_id else None
-        transaction = await FinancialTransaction.create(
+        category = title.category if title.category_id else None
+        fin_tx = FinancialTransaction.objects.create(
             operation_key=uuid4(),
             organization=organization,
             account=account,
@@ -299,12 +300,12 @@ async def settle_title(
             settled_at=datetime.now(UTC),
             status="settled",
         )
-        await _create_movement_journal(organization, user, transaction)
-        settlement = await TitleSettlement.create(
+        _create_movement_journal(organization, user, fin_tx)
+        settlement = TitleSettlement.objects.create(
             organization=organization,
             title=title,
             created_by=user,
-            financial_transaction=transaction,
+            financial_transaction=fin_tx,
             account=account,
             operation_key=operation_key,
             payment_method=payment_method,
@@ -319,20 +320,20 @@ async def settle_title(
             notes=notes.strip() or None,
         )
         title.status = amounts.new_status
-        await title.save(update_fields=["status"])
+        title.save(update_fields=["status"])
         return settlement
 
 
-async def cancel_title(*, organization: Organization, title_id: UUID) -> FinancialTitle:
-    async with in_transaction():
+def cancel_title(*, organization: Organization, title_id: UUID) -> FinancialTitle:
+    with transaction.atomic():
         title = (
-            await FinancialTitle.filter(id=title_id, organization=organization)
+            FinancialTitle.objects.filter(id=title_id, organization=organization)
             .select_for_update()
             .first()
         )
         if title is None:
             raise ValueError("Título não encontrado nesta organização.")
-        ensure_can_cancel(title.status, await TitleSettlement.filter(title=title).exists())
+        ensure_can_cancel(title.status, TitleSettlement.objects.filter(title=title).exists())
         title.status = "cancelled"
-        await title.save(update_fields=["status"])
+        title.save(update_fields=["status"])
         return title
