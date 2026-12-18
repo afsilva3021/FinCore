@@ -3,14 +3,14 @@
 from datetime import date
 from decimal import Decimal
 
-from tortoise.functions import Sum
+from django.db.models import Sum
 
 from fincore.infrastructure.models import FinancialTransaction, Organization
 
 ZERO = Decimal("0.00")
 
 
-async def realized_totals(
+def realized_totals(
     organization: Organization,
     start: date | None = None,
     end: date | None = None,
@@ -22,7 +22,7 @@ async def realized_totals(
     como despesa nova; aqui ele é abatido da natureza do movimento original.
     Transferências não entram nos totais de receita e despesa.
     """
-    query = FinancialTransaction.filter(
+    query = FinancialTransaction.objects.filter(
         organization=organization,
         status="settled",
         transaction_type__in=["income", "expense"],
@@ -32,35 +32,31 @@ async def realized_totals(
     if end is not None:
         query = query.filter(competence_date__lte=end)
 
-    async def totals_by_type(reversals: bool) -> dict[str, Decimal]:
+    def totals_by_type(reversals: bool) -> dict[str, Decimal]:
         scoped = (
             query.exclude(reversal_of_id=None) if reversals else query.filter(reversal_of_id=None)
         )
-        rows = (
-            await scoped.annotate(total=Sum("amount"))
-            .group_by("transaction_type")
-            .values("transaction_type", "total")
-        )
+        rows = scoped.values("transaction_type").annotate(total=Sum("amount"))
         return {row["transaction_type"]: Decimal(row["total"] or ZERO) for row in rows}
 
-    regular = await totals_by_type(reversals=False)
-    reversed_ = await totals_by_type(reversals=True)
+    regular = totals_by_type(reversals=False)
+    reversed_ = totals_by_type(reversals=True)
     income = regular.get("income", ZERO) - reversed_.get("expense", ZERO)
     expenses = regular.get("expense", ZERO) - reversed_.get("income", ZERO)
     return income.quantize(ZERO), expenses.quantize(ZERO)
 
 
-async def transaction_report(
+def transaction_report(
     organization: Organization, start: date, end: date
 ) -> tuple[list[FinancialTransaction], Decimal, Decimal]:
     if start > end:
         raise ValueError("A data inicial deve ser anterior à data final.")
-    movements = (
-        await FinancialTransaction.filter(
+    movements = list(
+        FinancialTransaction.objects.filter(
             organization=organization, competence_date__gte=start, competence_date__lte=end
         )
         .select_related("account", "category")
         .order_by("competence_date", "created_at")
     )
-    income, expenses = await realized_totals(organization, start, end)
+    income, expenses = realized_totals(organization, start, end)
     return movements, income, expenses

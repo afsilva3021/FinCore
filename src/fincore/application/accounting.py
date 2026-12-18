@@ -4,9 +4,8 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import UUID
 
-from tortoise.exceptions import IntegrityError
-from tortoise.functions import Sum
-from tortoise.transactions import in_transaction
+from django.db import IntegrityError, transaction
+from django.db.models import Sum
 
 from fincore.domain.accounting import (
     ACCOUNT_TYPES,
@@ -35,14 +34,14 @@ def parse_line_amount(value: str) -> Decimal:
     )
 
 
-async def _validated_lines(
+def _validated_lines(
     organization: Organization, lines: list[tuple[UUID, Decimal, Decimal]]
 ) -> list[tuple[LedgerAccount, Decimal, Decimal]]:
     clean_lines = normalize_journal_lines(lines)
     account_ids = {account_id for account_id, _, _ in clean_lines}
-    accounts = await LedgerAccount.filter(
-        id__in=account_ids, organization=organization, is_active=True
-    ).all()
+    accounts = list(
+        LedgerAccount.objects.filter(id__in=account_ids, organization=organization, is_active=True)
+    )
     if len(accounts) != len(account_ids):
         raise ValueError("Todas as contas contábeis devem pertencer à organização atual.")
     if any(account.is_synthetic for account in accounts):
@@ -51,7 +50,7 @@ async def _validated_lines(
     return [(account_map[account_id], debit, credit) for account_id, debit, credit in clean_lines]
 
 
-async def create_ledger_account(
+def create_ledger_account(
     organization: Organization,
     user: User,
     code: str,
@@ -66,14 +65,14 @@ async def create_ledger_account(
         raise ValueError("Selecione uma natureza contábil válida.")
     parent = None
     if parent_id:
-        parent = await LedgerAccount.get_or_none(
+        parent = LedgerAccount.objects.filter(
             id=parent_id, organization=organization, is_active=True
-        )
+        ).first()
         if parent is None or not parent.is_synthetic:
             raise ValueError("A conta superior deve ser um grupo sintético da organização.")
         if parent.account_type != account_type:
             raise ValueError("A natureza da conta deve corresponder à conta superior.")
-    return await LedgerAccount.create(
+    return LedgerAccount.objects.create(
         organization=organization,
         created_by=user,
         code=code.strip(),
@@ -84,7 +83,7 @@ async def create_ledger_account(
     )
 
 
-async def create_journal_entry(
+def create_journal_entry(
     *,
     organization: Organization,
     user: User,
@@ -95,17 +94,17 @@ async def create_journal_entry(
 ) -> JournalEntry:
     if not description.strip() or len(description) > 240:
         raise ValueError("Informe uma descrição de até 240 caracteres.")
-    validated_lines = await _validated_lines(organization, lines)
-    existing = await JournalEntry.get_or_none(
+    validated_lines = _validated_lines(organization, lines)
+    existing = JournalEntry.objects.filter(
         idempotency_key=idempotency_key, organization=organization
-    )
+    ).first()
     if existing:
         return existing
-    if await JournalEntry.exists(idempotency_key=idempotency_key):
+    if JournalEntry.objects.filter(idempotency_key=idempotency_key).exists():
         raise ValueError("Esta chave de operação já foi utilizada.")
     try:
-        async with in_transaction():
-            entry = await JournalEntry.create(
+        with transaction.atomic():
+            entry = JournalEntry.objects.create(
                 idempotency_key=idempotency_key,
                 organization=organization,
                 created_by=user,
@@ -113,7 +112,7 @@ async def create_journal_entry(
                 description=description.strip(),
                 status="draft",
             )
-            await JournalEntryLine.bulk_create(
+            JournalEntryLine.objects.bulk_create(
                 [
                     JournalEntryLine(
                         journal_entry=entry,
@@ -126,15 +125,15 @@ async def create_journal_entry(
             )
         return entry
     except IntegrityError:
-        duplicate = await JournalEntry.get_or_none(
+        duplicate = JournalEntry.objects.filter(
             idempotency_key=idempotency_key, organization=organization
-        )
+        ).first()
         if duplicate:
             return duplicate
         raise ValueError("Esta chave de operação já foi utilizada.") from None
 
 
-async def update_draft_journal_entry(
+def update_draft_journal_entry(
     *,
     organization: Organization,
     entry_id: UUID,
@@ -144,17 +143,17 @@ async def update_draft_journal_entry(
 ) -> JournalEntry:
     if not description.strip() or len(description) > 240:
         raise ValueError("Informe uma descrição de até 240 caracteres.")
-    validated_lines = await _validated_lines(organization, lines)
-    async with in_transaction():
+    validated_lines = _validated_lines(organization, lines)
+    with transaction.atomic():
         entry = (
-            await JournalEntry.filter(id=entry_id, organization=organization, status="draft")
+            JournalEntry.objects.filter(id=entry_id, organization=organization, status="draft")
             .select_for_update()
             .first()
         )
         if entry is None:
             raise ValueError("Somente rascunhos podem ser alterados.")
-        await JournalEntryLine.filter(journal_entry=entry).delete()
-        await JournalEntryLine.bulk_create(
+        JournalEntryLine.objects.filter(journal_entry=entry).delete()
+        JournalEntryLine.objects.bulk_create(
             [
                 JournalEntryLine(
                     journal_entry=entry,
@@ -167,14 +166,14 @@ async def update_draft_journal_entry(
         )
         entry.entry_date = entry_date
         entry.description = description.strip()
-        await entry.save(update_fields=["entry_date", "description"])
+        entry.save(update_fields=["entry_date", "description"])
     return entry
 
 
-async def post_journal_entry(organization: Organization, entry_id: UUID) -> JournalEntry:
-    async with in_transaction():
+def post_journal_entry(organization: Organization, entry_id: UUID) -> JournalEntry:
+    with transaction.atomic():
         entry = (
-            await JournalEntry.filter(id=entry_id, organization=organization)
+            JournalEntry.objects.filter(id=entry_id, organization=organization)
             .select_for_update()
             .first()
         )
@@ -183,31 +182,29 @@ async def post_journal_entry(organization: Organization, entry_id: UUID) -> Jour
         if entry.status == "posted":
             return entry
         ensure_can_post(entry.status)
-        lines = await JournalEntryLine.filter(journal_entry=entry).all()
+        lines = list(JournalEntryLine.objects.filter(journal_entry=entry))
         ensure_balanced(
             [(line.debit, line.credit) for line in lines], {line.currency for line in lines}
         )
         entry.status = "posted"
         entry.posted_at = datetime.now(UTC)
-        await entry.save(update_fields=["status", "posted_at"])
+        entry.save(update_fields=["status", "posted_at"])
     return entry
 
 
-async def reverse_journal_entry(
-    organization: Organization, user: User, entry_id: UUID
-) -> JournalEntry:
-    async with in_transaction():
+def reverse_journal_entry(organization: Organization, user: User, entry_id: UUID) -> JournalEntry:
+    with transaction.atomic():
         original = (
-            await JournalEntry.filter(id=entry_id, organization=organization, status="posted")
+            JournalEntry.objects.filter(id=entry_id, organization=organization, status="posted")
             .select_for_update()
             .first()
         )
         if original is None:
             raise ValueError("Somente lançamentos efetivados podem ser estornados.")
-        if await JournalEntry.exists(reversal_of=original):
+        if JournalEntry.objects.filter(reversal_of=original).exists():
             raise ValueError("Este lançamento já possui estorno.")
-        original_lines = await JournalEntryLine.filter(journal_entry=original).all()
-        reversal = await JournalEntry.create(
+        original_lines = list(JournalEntryLine.objects.filter(journal_entry=original))
+        reversal = JournalEntry.objects.create(
             organization=organization,
             created_by=user,
             reversal_of=original,
@@ -216,7 +213,7 @@ async def reverse_journal_entry(
             status="posted",
             posted_at=datetime.now(UTC),
         )
-        await JournalEntryLine.bulk_create(
+        JournalEntryLine.objects.bulk_create(
             [
                 JournalEntryLine(
                     journal_entry=reversal,
@@ -231,24 +228,24 @@ async def reverse_journal_entry(
     return reversal
 
 
-async def get_ledger_balances(
-    organization: Organization,
-) -> list[tuple[LedgerAccount, Decimal]]:
-    accounts = await LedgerAccount.filter(organization=organization, is_active=True).order_by(
-        "code"
+def get_ledger_balances(organization: Organization) -> list[tuple[LedgerAccount, Decimal]]:
+    accounts = list(
+        LedgerAccount.objects.filter(organization=organization, is_active=True).order_by("code")
     )
     account_rows: list[tuple[LedgerAccount, Decimal]] = []
     direct_balances: dict[UUID, Decimal] = {}
     children: dict[UUID, list[LedgerAccount]] = {}
     # Uma única agregação no banco para todas as contas (antes: uma query por conta).
     sums = {
-        row["account_id"]: (row["debit"] or Decimal("0.00"), row["credit"] or Decimal("0.00"))
-        for row in await JournalEntryLine.filter(
+        row["account_id"]: (
+            row["total_debit"] or Decimal("0.00"),
+            row["total_credit"] or Decimal("0.00"),
+        )
+        for row in JournalEntryLine.objects.filter(
             journal_entry__organization=organization, journal_entry__status="posted"
         )
-        .annotate(debit=Sum("debit"), credit=Sum("credit"))
-        .group_by("account_id")
-        .values("account_id", "debit", "credit")
+        .values("account_id")
+        .annotate(total_debit=Sum("debit"), total_credit=Sum("credit"))
     }
     for account in accounts:
         debit, credit = sums.get(account.id, (Decimal("0.00"), Decimal("0.00")))

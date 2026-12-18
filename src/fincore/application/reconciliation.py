@@ -6,8 +6,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
-from tortoise.exceptions import IntegrityError
-from tortoise.transactions import in_transaction
+from django.db import IntegrityError, transaction
 
 from fincore.infrastructure.models import (
     FinancialAccount,
@@ -63,26 +62,27 @@ def parse_ofx(content: str) -> list[OFXTransaction]:
     return results
 
 
-async def import_ofx(
+def import_ofx(
     organization: Organization,
     account_id: UUID,
     content: str,
 ) -> tuple[int, int]:
     parsed = parse_ofx(content)
-    account = await FinancialAccount.get_or_none(id=account_id, organization=organization)
+    account = FinancialAccount.objects.filter(id=account_id, organization=organization).first()
     if account is None:
         raise ValueError("Conta financeira não encontrada.")
     created = 0
     for item in parsed:
         try:
-            await ImportedStatementTransaction.create(
-                organization=organization,
-                account=account,
-                external_id=item.external_id,
-                posted_at=item.posted_at,
-                description=item.description,
-                amount=item.amount,
-            )
+            with transaction.atomic():
+                ImportedStatementTransaction.objects.create(
+                    organization=organization,
+                    account=account,
+                    external_id=item.external_id,
+                    posted_at=item.posted_at,
+                    description=item.description,
+                    amount=item.amount,
+                )
             created += 1
         except IntegrityError:
             # Uma repetição do mesmo extrato é idempotente; FITID identifica o item.
@@ -90,18 +90,18 @@ async def import_ofx(
     return created, len(parsed) - created
 
 
-async def match_statement_transaction(
+def match_statement_transaction(
     organization: Organization,
     user: User,
     statement_id: UUID,
     financial_transaction_id: UUID,
 ) -> ReconciliationMatch:
-    statement = await ImportedStatementTransaction.get_or_none(
+    statement = ImportedStatementTransaction.objects.filter(
         id=statement_id, organization=organization
-    )
-    movement = await FinancialTransaction.get_or_none(
+    ).first()
+    movement = FinancialTransaction.objects.filter(
         id=financial_transaction_id, organization=organization
-    )
+    ).first()
     if statement is None or movement is None:
         raise ValueError("Movimentação não encontrada nesta organização.")
     if movement.account_id != statement.account_id:
@@ -116,20 +116,18 @@ async def match_statement_transaction(
         raise ValueError("O valor diverge do extrato; revise antes de conciliar.")
     if movement.competence_date != statement.posted_at:
         raise ValueError("A data de competência diverge da data do extrato.")
-    if (
-        await ReconciliationMatch.filter(organization=organization)
-        .filter(statement_transaction=statement)
-        .exists()
-    ):
+    if ReconciliationMatch.objects.filter(
+        organization=organization, statement_transaction=statement
+    ).exists():
         raise ValueError("Este item de extrato já está conciliado.")
-    async with in_transaction():
-        match = await ReconciliationMatch.create(
+    with transaction.atomic():
+        match = ReconciliationMatch.objects.create(
             organization=organization,
             statement_transaction=statement,
             financial_transaction=movement,
             matched_by=user,
         )
-        await ReconciliationEvent.create(
+        ReconciliationEvent.objects.create(
             organization=organization,
             statement_transaction=statement,
             financial_transaction=movement,
@@ -139,25 +137,25 @@ async def match_statement_transaction(
     return match
 
 
-async def unmatch_statement_transaction(
+def unmatch_statement_transaction(
     organization: Organization, user: User, statement_id: UUID
 ) -> None:
-    statement = await ImportedStatementTransaction.get_or_none(
+    statement = ImportedStatementTransaction.objects.filter(
         id=statement_id, organization=organization
-    )
+    ).first()
     if statement is None:
         raise ValueError("Item de extrato não encontrado.")
-    match = await ReconciliationMatch.filter(
+    match = ReconciliationMatch.objects.filter(
         organization=organization, statement_transaction=statement
     ).first()
     if match is None:
         raise ValueError("Este item de extrato não está conciliado.")
-    async with in_transaction():
-        await ReconciliationEvent.create(
+    with transaction.atomic():
+        ReconciliationEvent.objects.create(
             organization=organization,
             statement_transaction=statement,
             financial_transaction_id=match.financial_transaction_id,
             actor=user,
             action="unmatched",
         )
-        await match.delete()
+        match.delete()

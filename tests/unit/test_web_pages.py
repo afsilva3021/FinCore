@@ -1,10 +1,9 @@
 import json
 from pathlib import Path
 
+from django.test import Client
 from inertia_testing import inertia_page, inertia_props
-from robyn.testing import TestClient as RobynTestClient
 
-from fincore.app import app
 from fincore.presentation import inertia
 
 FRONTEND = Path(__file__).parents[2] / "frontend" / "src"
@@ -15,12 +14,12 @@ def _frontend_source(*parts: str) -> str:
 
 
 def test_login_page_renders_the_inertia_root_with_csrf_token() -> None:
-    response = RobynTestClient(app).get("/login")
+    response = Client().get("/login")
 
     assert response.status_code == 200
     assert 'lang="pt-BR"' in response.text
     assert '<div id="app"></div>' in response.text
-    assert response.headers.get("vary") == "X-Inertia"
+    assert response.headers.get("Vary") == "X-Inertia"
     page = inertia_page(response)
     assert page["component"] == "Auth/Login"
     assert page["url"] == "/login"
@@ -29,7 +28,7 @@ def test_login_page_renders_the_inertia_root_with_csrf_token() -> None:
 
 
 def test_registration_page_sends_password_rules_and_no_typed_values() -> None:
-    response = RobynTestClient(app).get("/register")
+    response = Client().get("/register")
 
     assert response.status_code == 200
     page = inertia_page(response)
@@ -40,37 +39,37 @@ def test_registration_page_sends_password_rules_and_no_typed_values() -> None:
 
 def test_inertia_visit_returns_json_with_protocol_headers() -> None:
     assets = inertia.load_assets()
-    response = RobynTestClient(app).get(
+    response = Client().get(
         "/login", headers={"X-Inertia": "true", "X-Inertia-Version": assets.version}
     )
 
     assert response.status_code == 200
-    assert response.headers.get("x-inertia") == "true"
-    assert response.headers.get("vary") == "X-Inertia"
-    assert (response.headers.get("content-type") or "").startswith("application/json")
+    assert response.headers.get("X-Inertia") == "true"
+    assert response.headers.get("Vary") == "X-Inertia"
+    assert (response.headers.get("Content-Type") or "").startswith("application/json")
     page = json.loads(response.text)
     assert page["component"] == "Auth/Login"
     assert page["version"] == assets.version
 
 
 def test_outdated_assets_force_a_full_page_reload() -> None:
-    response = RobynTestClient(app).get(
+    response = Client().get(
         "/login?next=1", headers={"X-Inertia": "true", "X-Inertia-Version": "versao-antiga"}
     )
 
     assert response.status_code == 409
-    assert response.headers.get("x-inertia-location") == "/login?next=1"
+    assert response.headers.get("X-Inertia-Location") == "/login?next=1"
 
 
 def test_unauthenticated_inertia_visit_is_redirected_to_login() -> None:
-    response = RobynTestClient(app).get("/dashboard", headers={"X-Inertia": "true"})
+    response = Client().get("/dashboard", headers={"X-Inertia": "true"})
 
     assert response.status_code == 303
-    assert response.headers.get("location") == "/login"
+    assert response.headers.get("Location") == "/login"
 
 
 def test_partial_reload_returns_only_requested_props() -> None:
-    response = RobynTestClient(app).get(
+    response = Client().get(
         "/register",
         headers={
             "X-Inertia": "true",
@@ -140,11 +139,8 @@ def test_user_confirmations_use_the_shared_modal_instead_of_browser_dialogs() ->
 def test_versioned_api_exposes_health_and_requires_session_for_business_data(
     monkeypatch,
 ) -> None:
-    async def database_ready() -> bool:
-        return True
-
-    monkeypatch.setattr("fincore.presentation.routes.api.database_is_ready", database_ready)
-    client = RobynTestClient(app)
+    monkeypatch.setattr("fincore.presentation.routes.api.database_is_ready", lambda: True)
+    client = Client()
 
     health = client.get("/api/v1/health")
     accounts = client.get("/api/v1/accounts")

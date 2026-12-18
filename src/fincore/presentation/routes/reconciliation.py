@@ -2,8 +2,10 @@
 
 from uuid import UUID
 
-from robyn import Request, Response
-from tortoise.exceptions import IntegrityError
+from django.db import IntegrityError
+from django.http import HttpRequest, HttpResponse
+from django.urls import path
+from django.views.decorators.http import require_GET, require_POST
 
 from fincore.application.queries import (
     active_accounts,
@@ -29,126 +31,133 @@ from fincore.presentation.web import (
 )
 
 
-def register_reconciliation_routes(app: object) -> None:
-    async def render_reconciliation(
-        request: Request,
-        current: CurrentUser,
-        organization: Organization,
-        message: str | None = None,
-        error: str | None = None,
-        form: dict[str, str] | None = None,
-        *,
-        status: int = 200,
-    ) -> Response:
-        imported, pagination = await _paginate(statement_query(organization), request)
-        # Vínculos e candidatos da página em duas queries (antes: duas por linha do extrato).
-        matches = await matches_by_statement(item.id for item in imported)
-        candidates = await reconciliation_candidates(organization, imported)
-        rows = [
-            {
-                "id": str(item.id),
-                "posted_at": iso(item.posted_at),
-                "account_name": item.account.name,
-                "description": item.description,
-                "external_id": item.external_id,
-                "amount": money(item.amount),
-                "is_matched": item.id in matches,
-                "candidates": [
-                    {
-                        "id": str(movement.id),
-                        "description": movement.description,
-                        "amount": money(movement.amount),
-                    }
-                    for movement in candidates.get((item.account_id, item.posted_at), [])
-                ],
-            }
-            for item in imported
-        ]
-        return await _inertia(
-            request,
-            "Reconciliation",
-            {
-                "accounts": [
-                    account_option(account) for account in await active_accounts(organization)
-                ],
-                "rows": rows,
-                "pagination": pagination.as_props(),
-                "message": message,
-                "form": clean_form(form),
-                "errors": {"form": error} if error else {},
-            },
-            current=current,
-            organization=organization,
-            status=status,
-            page_url="/reconciliation",
+def _render_reconciliation(
+    request: HttpRequest,
+    current: CurrentUser,
+    organization: Organization,
+    message: str | None = None,
+    error: str | None = None,
+    form: dict[str, str] | None = None,
+    *,
+    status: int = 200,
+) -> HttpResponse:
+    imported, pagination = _paginate(statement_query(organization), request)
+    # Vínculos e candidatos da página em duas queries (antes: duas por linha do extrato).
+    matches = matches_by_statement(item.id for item in imported)
+    candidates = reconciliation_candidates(organization, imported)
+    rows = [
+        {
+            "id": str(item.id),
+            "posted_at": iso(item.posted_at),
+            "account_name": item.account.name,
+            "description": item.description,
+            "external_id": item.external_id,
+            "amount": money(item.amount),
+            "is_matched": item.id in matches,
+            "candidates": [
+                {
+                    "id": str(movement.id),
+                    "description": movement.description,
+                    "amount": money(movement.amount),
+                }
+                for movement in candidates.get((item.account_id, item.posted_at), [])
+            ],
+        }
+        for item in imported
+    ]
+    return _inertia(
+        request,
+        "Reconciliation",
+        {
+            "accounts": [account_option(account) for account in active_accounts(organization)],
+            "rows": rows,
+            "pagination": pagination.as_props(),
+            "message": message,
+            "form": clean_form(form),
+            "errors": {"form": error} if error else {},
+        },
+        current=current,
+        organization=organization,
+        status=status,
+        page_url="/reconciliation",
+    )
+
+
+@require_GET
+@login_required
+def reconciliation_page(request: HttpRequest, current: CurrentUser) -> HttpResponse:
+    return _render_reconciliation(request, current, current[1].organization)
+
+
+@require_POST
+@login_required
+def import_statement_page(request: HttpRequest, current: CurrentUser) -> HttpResponse:
+    form = _form_data(request)
+    organization = current[1].organization
+    if not _valid_csrf(request, form.get("csrf", "")):
+        return _redirect("/reconciliation")
+    try:
+        created, duplicates = import_ofx(
+            organization, UUID(form.get("account_id", "")), form.get("ofx_content", "")
         )
+    except (ValueError, KeyError) as exc:
+        return _render_reconciliation(
+            request, current, organization, error=str(exc), form=form, status=400
+        )
+    return _render_reconciliation(
+        request,
+        current,
+        organization,
+        message=f"{created} lançamento(s) importado(s); {duplicates} duplicado(s) ignorado(s).",
+    )
 
-    @app.get("/reconciliation")
-    @login_required
-    async def reconciliation_page(request: Request, current: CurrentUser) -> Response:
-        return await render_reconciliation(request, current, await current[1].organization)
 
-    @app.post("/reconciliation/import")
-    @login_required
-    async def import_statement_page(request: Request, current: CurrentUser) -> Response:
-        form = _form_data(request)
-        organization = await current[1].organization
-        if not _valid_csrf(request, form.get("csrf", "")):
-            return _redirect("/reconciliation")
-        try:
-            created, duplicates = await import_ofx(
-                organization, UUID(form.get("account_id", "")), form.get("ofx_content", "")
-            )
-        except (ValueError, KeyError) as exc:
-            return await render_reconciliation(
-                request, current, organization, error=str(exc), form=form, status=400
-            )
-        return await render_reconciliation(
+@require_POST
+@login_required
+def match_statement_page(
+    request: HttpRequest, current: CurrentUser, statement_id: str
+) -> HttpResponse:
+    form = _form_data(request)
+    organization = current[1].organization
+    if not _valid_csrf(request, form.get("csrf", "")):
+        return _redirect("/reconciliation")
+    try:
+        match_statement_transaction(
+            organization,
+            current[0],
+            UUID(statement_id),
+            UUID(form.get("financial_transaction_id", "")),
+        )
+    except (ValueError, KeyError, IntegrityError) as exc:
+        return _render_reconciliation(
             request,
             current,
             organization,
-            message=(
-                f"{created} lançamento(s) importado(s); {duplicates} duplicado(s) ignorado(s)."
-            ),
+            error=str(exc) or "Vínculo já utilizado.",
+            status=400,
         )
+    return _redirect("/reconciliation")
 
-    @app.post("/reconciliation/:statement_id/match")
-    @login_required
-    async def match_statement_page(request: Request, current: CurrentUser) -> Response:
-        form = _form_data(request)
-        organization = await current[1].organization
-        if not _valid_csrf(request, form.get("csrf", "")):
-            return _redirect("/reconciliation")
-        try:
-            await match_statement_transaction(
-                organization,
-                current[0],
-                UUID(request.path_params["statement_id"]),
-                UUID(form.get("financial_transaction_id", "")),
-            )
-        except (ValueError, KeyError, IntegrityError) as exc:
-            return await render_reconciliation(
-                request,
-                current,
-                organization,
-                error=str(exc) or "Vínculo já utilizado.",
-                status=400,
-            )
-        return _redirect("/reconciliation")
 
-    @app.post("/reconciliation/:statement_id/unmatch")
-    @login_required
-    async def unmatch_statement_page(request: Request, current: CurrentUser) -> Response:
-        form = _form_data(request)
-        organization = await current[1].organization
-        if not _valid_csrf(request, form.get("csrf", "")):
-            return _redirect("/reconciliation")
-        try:
-            await unmatch_statement_transaction(
-                organization, current[0], UUID(request.path_params["statement_id"])
-            )
-        except (ValueError, KeyError) as exc:
-            return await render_reconciliation(
-                request, current, organization, error=str(exc), status=400
-            )
+@require_POST
+@login_required
+def unmatch_statement_page(
+    request: HttpRequest, current: CurrentUser, statement_id: str
+) -> HttpResponse:
+    form = _form_data(request)
+    organization = current[1].organization
+    if not _valid_csrf(request, form.get("csrf", "")):
         return _redirect("/reconciliation")
+    try:
+        unmatch_statement_transaction(organization, current[0], UUID(statement_id))
+    except (ValueError, KeyError) as exc:
+        return _render_reconciliation(request, current, organization, error=str(exc), status=400)
+    return _redirect("/reconciliation")
+
+
+urlpatterns = [
+    path("reconciliation", reconciliation_page),
+    path("reconciliation/import", import_statement_page),
+    path("reconciliation/<str:statement_id>/match", match_statement_page),
+    path("reconciliation/<str:statement_id>/unmatch", unmatch_statement_page),
+]

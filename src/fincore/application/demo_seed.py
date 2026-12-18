@@ -43,26 +43,26 @@ INCOME = [
 ]
 
 
-async def seed_demo(today: date | None = None) -> str:
+def seed_demo(today: date | None = None) -> str:
     today = today or date.today()
-    if await User.exists(email=DEMO_EMAIL):
+    if User.objects.filter(email=DEMO_EMAIL).exists():
         raise ValueError("Os dados de demonstração já existem neste banco.")
-    owner = await register_user("Ana Demonstração", DEMO_EMAIL, DEMO_PASSWORD, DEMO_ORGANIZATION)
-    organization = await (await Membership.get(user=owner)).organization
-    await add_member(organization, "Bruno Leitura", VIEWER_EMAIL, DEMO_PASSWORD, "viewer")
+    owner = register_user("Ana Demonstração", DEMO_EMAIL, DEMO_PASSWORD, DEMO_ORGANIZATION)
+    organization = Membership.objects.select_related("organization").get(user=owner).organization
+    add_member(organization, "Bruno Leitura", VIEWER_EMAIL, DEMO_PASSWORD, "viewer")
 
-    bank = await create_account(organization, owner, "Banco Exemplo", "bank", Decimal("15000.00"))
-    cash = await create_account(organization, owner, "Caixa da loja", "cash", Decimal("800.00"))
+    bank = create_account(organization, owner, "Banco Exemplo", "bank", Decimal("15000.00"))
+    cash = create_account(organization, owner, "Caixa da loja", "cash", Decimal("800.00"))
     categories = {}
     for kind, names in (
         ("expense", {name for _, name, _ in EXPENSES}),
         ("income", {name for _, name, _ in INCOME}),
     ):
         for name in sorted(names):
-            categories[name] = await create_category(organization, owner, name, kind, "analytic")
+            categories[name] = create_category(organization, owner, name, kind, "analytic")
 
-    async def movement(kind: str, description: str, category: str, amount: str, day: date):
-        await create_movement(
+    def movement(kind: str, description: str, category: str, amount: str, day: date):
+        create_movement(
             organization=organization,
             user=owner,
             operation_key=uuid4(),
@@ -79,10 +79,10 @@ async def seed_demo(today: date | None = None) -> str:
     for month in range(3):
         base = today - timedelta(days=30 * month)
         for offset, (text, category, amount) in enumerate(EXPENSES):
-            await movement("expense", text, category, amount, base - timedelta(days=offset))
+            movement("expense", text, category, amount, base - timedelta(days=offset))
         for offset, (text, category, amount) in enumerate(INCOME):
-            await movement("income", text, category, amount, base - timedelta(days=offset * 2))
-    await create_transfer(
+            movement("income", text, category, amount, base - timedelta(days=offset * 2))
+    create_transfer(
         organization=organization,
         user=owner,
         operation_key=uuid4(),
@@ -93,7 +93,7 @@ async def seed_demo(today: date | None = None) -> str:
         competence_date=today,
     )
 
-    await save_counterparty(
+    save_counterparty(
         organization=organization,
         person_type="company",
         name="Moinho Exemplo Ltda",
@@ -101,7 +101,7 @@ async def seed_demo(today: date | None = None) -> str:
         city="São Paulo",
         state="SP",
     )
-    supplier_titles = await create_titles(
+    supplier_titles = create_titles(
         organization=organization,
         user=owner,
         title_type="payable",
@@ -117,7 +117,7 @@ async def seed_demo(today: date | None = None) -> str:
         payment_terms="installment",
         installment_count=3,
     )
-    await settle_title(
+    settle_title(
         organization=organization,
         user=owner,
         title_id=supplier_titles[0].id,
@@ -127,7 +127,7 @@ async def seed_demo(today: date | None = None) -> str:
         account_id=bank.id,
         payment_method="boleto",
     )
-    await create_titles(
+    create_titles(
         organization=organization,
         user=owner,
         title_type="receivable",

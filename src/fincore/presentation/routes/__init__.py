@@ -1,25 +1,27 @@
-"""Registro das rotas HTTP, um módulo por área do sistema."""
+"""Agregação das rotas HTTP do Django por área funcional."""
 
-from fincore.presentation.routes.accounting import register_accounting_routes
-from fincore.presentation.routes.api import register_api_routes
-from fincore.presentation.routes.api_titles import register_title_api_routes
-from fincore.presentation.routes.auth import register_web_routes
-from fincore.presentation.routes.contacts import register_counterparty_routes
-from fincore.presentation.routes.finance import register_finance_routes
-from fincore.presentation.routes.integrations import register_demo_integration_routes
-from fincore.presentation.routes.members import register_member_routes
-from fincore.presentation.routes.reconciliation import register_reconciliation_routes
-from fincore.presentation.routes.reports import register_report_routes
+from fincore.presentation.routes.accounting import urlpatterns as accounting_urls
+from fincore.presentation.routes.api import urlpatterns as api_urls
+from fincore.presentation.routes.api_titles import urlpatterns as title_api_urls
+from fincore.presentation.routes.auth import urlpatterns as auth_urls
+from fincore.presentation.routes.contacts import urlpatterns as contacts_urls
+from fincore.presentation.routes.finance import urlpatterns as finance_urls
+from fincore.presentation.routes.integrations import urlpatterns as integrations_urls
+from fincore.presentation.routes.members import urlpatterns as members_urls
+from fincore.presentation.routes.reconciliation import urlpatterns as reconciliation_urls
+from fincore.presentation.routes.reports import urlpatterns as reports_urls
 
-__all__ = [
-    "register_web_routes",
-    "register_finance_routes",
-    "register_accounting_routes",
-    "register_reconciliation_routes",
-    "register_report_routes",
-    "register_demo_integration_routes",
-    "register_api_routes",
-    "register_title_api_routes",
-    "register_counterparty_routes",
-    "register_member_routes",
+urlpatterns = [
+    *auth_urls,
+    *contacts_urls,
+    *members_urls,
+    *finance_urls,
+    *accounting_urls,
+    *reconciliation_urls,
+    *reports_urls,
+    *integrations_urls,
+    *api_urls,
+    *title_api_urls,
 ]
+
+__all__ = ["urlpatterns"]

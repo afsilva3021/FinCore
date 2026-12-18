@@ -3,9 +3,8 @@ from ipaddress import ip_network
 from types import SimpleNamespace
 
 import pytest
-from robyn.testing import TestClient as RobynTestClient
+from django.test import Client
 
-from fincore.app import app
 from fincore.config.settings import DEFAULT_AUTH_SECRET, Settings, _networks, startup_problems
 from fincore.infrastructure.db_roles import validate_role_settings
 
@@ -95,7 +94,7 @@ def test_forwarded_client_ip_is_only_read_behind_a_trusted_proxy(monkeypatch) ->
     )
 
     def request(peer: str, forwarded: str) -> SimpleNamespace:
-        return SimpleNamespace(ip_addr=peer, headers={"x-forwarded-for": forwarded})
+        return SimpleNamespace(META={"REMOTE_ADDR": peer}, headers={"X-Forwarded-For": forwarded})
 
     assert web._client_ip(request("172.30.0.10", "203.0.113.7")) == "203.0.113.7"
     assert web._client_ip(request("172.30.0.10", "1.1.1.1, 203.0.113.7")) == "203.0.113.7"
@@ -108,12 +107,12 @@ def test_closed_registration_hides_the_page_and_refuses_posts(monkeypatch) -> No
     from fincore.presentation.routes import auth
 
     monkeypatch.setattr(auth, "settings", replace(Settings(), allow_registration=False))
-    client = RobynTestClient(app)
+    client = Client()
 
     page = client.get("/register")
-    post = client.post("/register", body="full_name=X", headers={"content-type": "x"})
+    post = client.post("/register", data="full_name=X", content_type="text/plain")
     login = client.get("/login")
 
-    assert page.status_code == 303 and page.headers.get("location") == "/login"
+    assert page.status_code == 303 and page.headers.get("Location") == "/login"
     assert post.status_code == 403
     assert inertia_props(login)["registration_open"] is False

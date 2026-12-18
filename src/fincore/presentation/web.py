@@ -1,30 +1,22 @@
 """Sessão, CSRF, autorização e montagem das páginas React servidas pelo Inertia."""
 
+import functools
 import json
 import secrets
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
-from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlencode
 from uuid import UUID, uuid4
 
+from django.db.models import Q
+from django.http import HttpRequest, HttpResponse
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
-from robyn import Request, Response
 
-from fincore.application.accounting import (
-    get_ledger_balances,
-    parse_line_amount,
-)
-from fincore.application.counterparties import (
-    list_counterparties,
-)
-from fincore.application.finance import (
-    get_account_balances,
-)
-from fincore.application.identity import (
-    PASSWORD_RULES_TEXT,
-)
+from fincore.application.accounting import get_ledger_balances, parse_line_amount
+from fincore.application.counterparties import list_counterparties
+from fincore.application.finance import get_account_balances
+from fincore.application.identity import PASSWORD_RULES_TEXT
 from fincore.application.members import (
     ROLE_DESCRIPTIONS,
     ROLE_LABELS,
@@ -48,9 +40,7 @@ from fincore.application.queries import (
     transactions_query,
     unsettled_titles,
 )
-from fincore.application.titles import (
-    title_balances,
-)
+from fincore.application.titles import title_balances
 from fincore.config.settings import settings
 from fincore.infrastructure.models import (
     FinancialAccount,
@@ -90,71 +80,66 @@ WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 CurrentUser = tuple[User, Membership]
 
 
-async def enforce_write_permission(request: Request) -> Request | Response:
+def enforce_write_permission(request: HttpRequest) -> HttpResponse | None:
     """Middleware global: perfis sem permissão de escrita não alteram nada.
 
     Fica antes de todas as rotas, então uma rota nova já nasce protegida (negar por
     padrão). Requisições sem sessão seguem para a rota, que responde 401/redirect.
     """
-    path = request.url.path
-    if request.method.upper() not in WRITE_METHODS or path in WRITE_EXEMPT_PATHS:
-        return request
-    current = await _current_user(request)
+    path = request.path
+    if (request.method or "").upper() not in WRITE_METHODS or path in WRITE_EXEMPT_PATHS:
+        return None
+    current = _current_user(request)
     if current is None or can_write(current[1].role):
-        return request
+        return None
     message = "Seu perfil é somente leitura; peça a um proprietário para alterar o acesso."
     if path.startswith("/api/"):
-        return Response(
-            status_code=403,
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            description=json.dumps({"error": {"code": "forbidden", "message": message}}),
+        return HttpResponse(
+            json.dumps({"error": {"code": "forbidden", "message": message}}, ensure_ascii=False),
+            status=403,
+            content_type="application/json; charset=utf-8",
         )
-    return await _forbidden(request, current, message)
+    return _forbidden(request, current, message)
 
 
-async def _forbidden(request: Request, current: CurrentUser | None, message: str) -> Response:
-    return await _inertia(
+def _forbidden(request: HttpRequest, current: CurrentUser | None, message: str) -> HttpResponse:
+    return _inertia(
         request, "Forbidden", {"message": message}, current=current, status=403, page_url="/"
     )
 
 
-def _response(body: str, status: int = 200) -> Response:
+def _response(body: str, status: int = 200) -> HttpResponse:
     """Resposta de texto simples (erros fora das páginas, como 404 de um contato)."""
-    return Response(
-        status_code=status,
-        headers={"Content-Type": "text/plain; charset=utf-8"},
-        body=body,
-    )
+    return HttpResponse(body, status=status, content_type="text/plain; charset=utf-8")
 
 
-def _redirect(location: str, status: int = 303) -> Response:
-    return Response(status_code=status, headers={"Location": location}, body="")
+def _redirect(location: str, status: int = 303) -> HttpResponse:
+    response = HttpResponse("", status=status)
+    response["Location"] = location
+    return response
 
 
-def _cookie_value(request: Request, name: str) -> str | None:
-    cookie = SimpleCookie()
-    cookie.load(request.headers.get("cookie") or "")
-    morsel = cookie.get(name)
-    return morsel.value if morsel else None
+def _cookie_value(request: HttpRequest, name: str) -> str | None:
+    return request.COOKIES.get(name)
 
 
-def _set_cookie(response: Response, name: str, value: str, max_age: int) -> None:
+def _set_cookie(response: HttpResponse, name: str, value: str, max_age: int) -> None:
     response.set_cookie(
         key=name,
         value=value,
         path="/",
         max_age=max_age,
         secure=settings.secure_cookies,
-        http_only=name == COOKIE_AUTH,
-        same_site="Lax",
+        httponly=name == COOKIE_AUTH,
+        samesite="Lax",
     )
 
 
-def _csrf_cookie(response: Response, token: str) -> None:
+def _csrf_cookie(response: HttpResponse, token: str) -> None:
     _set_cookie(response, COOKIE_CSRF, csrf_serializer.dumps(token), CSRF_TTL_SECONDS)
 
 
-def _valid_csrf(request: Request, submitted: str) -> bool:
+def _valid_csrf(request: HttpRequest, submitted: str) -> bool:
     cookie_value = _cookie_value(request, COOKIE_CSRF)
     if not cookie_value or not submitted:
         return False
@@ -171,11 +156,11 @@ def _session_token(user: User, membership: Membership) -> str:
     )
 
 
-def _client_ip(request: Request) -> str | None:
+def _client_ip(request: HttpRequest) -> str | None:
     """IP do cliente; o X-Forwarded-For só é aceito quando vem de um proxy confiável."""
-    peer = request.ip_addr
+    peer = request.META.get("REMOTE_ADDR")
     if peer and settings.is_trusted_proxy(peer):
-        forwarded = request.headers.get("x-forwarded-for") or ""
+        forwarded = request.headers.get("X-Forwarded-For") or ""
         hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
         for hop in reversed(hops):
             if not settings.is_trusted_proxy(hop):
@@ -183,7 +168,7 @@ def _client_ip(request: Request) -> str | None:
     return peer
 
 
-async def _current_user(request: Request) -> tuple[User, Membership] | None:
+def _current_user(request: HttpRequest) -> tuple[User, Membership] | None:
     token = _cookie_value(request, COOKIE_AUTH)
     if not token:
         return None
@@ -191,47 +176,40 @@ async def _current_user(request: Request) -> tuple[User, Membership] | None:
         payload = serializer.loads(token, max_age=SESSION_TTL_SECONDS)
     except BadSignature, SignatureExpired:
         return None
-    return await session_membership(payload.get("uid"), payload.get("org"), payload.get("sv"))
-
-
-def _as_route(handler, wrapper):
-    # Sem functools.wraps de propósito: o Robyn inspeciona a assinatura do handler e deve
-    # enxergar só `request`; __wrapped__ faria o inspect expor também `current`.
-    wrapper.__name__ = handler.__name__
-    wrapper.__qualname__ = handler.__qualname__
-    wrapper.__doc__ = handler.__doc__
-    return wrapper
+    return session_membership(payload.get("uid"), payload.get("org"), payload.get("sv"))
 
 
 def login_required(handler):
     """Páginas: sem sessão válida, redireciona para /login; senão injeta `current`."""
 
-    async def route(request: Request) -> Response:
-        current = await _current_user(request)
+    @functools.wraps(handler)
+    def route(request: HttpRequest, *args, **kwargs) -> HttpResponse:
+        current = _current_user(request)
         if current is None:
             return _redirect("/login")
-        return await handler(request, current)
+        return handler(request, current, *args, **kwargs)
 
-    return _as_route(handler, route)
+    return route
 
 
 def api_login_required(handler):
     """Rotas da API: sem sessão válida, responde 401 JSON; senão injeta `current`."""
 
-    async def route(request: Request) -> Response:
-        current = await _current_user(request)
+    @functools.wraps(handler)
+    def route(request: HttpRequest, *args, **kwargs) -> HttpResponse:
+        current = _current_user(request)
         if current is None:
-            return Response(
-                status_code=401,
-                headers={"Content-Type": "application/json; charset=utf-8"},
-                description=json.dumps(
+            return HttpResponse(
+                json.dumps(
                     {"error": {"code": "unauthenticated", "message": "Sessão necessária."}},
                     ensure_ascii=False,
                 ),
+                status=401,
+                content_type="application/json; charset=utf-8",
             )
-        return await handler(request, current)
+        return handler(request, current, *args, **kwargs)
 
-    return _as_route(handler, route)
+    return route
 
 
 # --- Inertia ----------------------------------------------------------------------------
@@ -242,8 +220,8 @@ def _errors(error: str | None) -> dict[str, str]:
     return {"form": error} if error else {}
 
 
-async def _inertia(
-    request: Request,
+def _inertia(
+    request: HttpRequest,
     component: str,
     props: dict[str, object],
     *,
@@ -251,7 +229,7 @@ async def _inertia(
     organization: Organization | None = None,
     status: int = 200,
     page_url: str | None = None,
-) -> Response:
+) -> HttpResponse:
     """Renderiza um componente React com os props compartilhados por todas as páginas.
 
     `page_url` é o endereço da tela exibida quando a resposta vem de um POST (erro de
@@ -261,7 +239,7 @@ async def _inertia(
     if current is not None:
         user, membership = current
         if organization is None:
-            organization = await membership.organization
+            organization = membership.organization
         auth = {
             "user": {"name": user.full_name, "email": user.email},
             "organization": {"name": organization.name},
@@ -276,7 +254,7 @@ async def _inertia(
         body_classes.append("auth-body")
     if auth is not None and not auth["can_write"]:
         body_classes.append("is-readonly")
-    url = page_url if request.method.upper() != "GET" and page_url else None
+    url = page_url if (request.method or "").upper() != "GET" and page_url else None
     return inertia.render(
         request,
         component,
@@ -311,19 +289,20 @@ class PageInfo:
         }
 
 
-def _page_number(request: Request) -> int:
+def _page_number(request: HttpRequest) -> int:
     try:
-        number = int(request.query_params.get("page", "1") or "1")
+        number = int(request.GET.get("page", "1") or "1")
     except ValueError:
         return 1
     return min(max(number, 1), MAX_PAGE)
 
 
-async def _paginate(query, request: Request, *, keep: tuple[str, ...] = (), size: int = PAGE_SIZE):
+def _paginate(query, request: HttpRequest, *, keep: tuple[str, ...] = (), size: int = PAGE_SIZE):
     """Busca uma página (size + 1 linhas para saber se há próxima) e os links de navegação."""
     number = _page_number(request)
-    rows = list(await query.offset((number - 1) * size).limit(size + 1))
-    params = {key: value for key in keep if (value := request.query_params.get(key, ""))}
+    start = (number - 1) * size
+    rows = list(query[start : start + size + 1])
+    params = {key: value for key in keep if (value := request.GET.get(key, ""))}
     info = PageInfo(number, number > 1, len(rows) > size, params)
     return rows[:size], info
 
@@ -341,14 +320,24 @@ def _form_value(value: object) -> str | None:
     return None
 
 
-def _form_data(request: Request) -> dict[str, str]:
+def _form_data(request: HttpRequest) -> dict[str, str]:
     """Campos enviados pelo formulário: JSON (Inertia) ou application/x-www-form-urlencoded.
 
     O token CSRF pode vir no campo `csrf` ou no cabeçalho `X-CSRF-Token`, que o cliente
     React envia em toda visita.
     """
-    body = request.body.decode() if isinstance(request.body, bytes) else request.body
-    content_type = (request.headers.get("content-type") or "").lower()
+    body = (
+        request.body.decode("utf-8", errors="replace")
+        if isinstance(request.body, bytes)
+        else (request.body or "")
+    )
+    headers = request.headers
+    content_type = (
+        getattr(request, "content_type", "")
+        or headers.get("Content-Type")
+        or headers.get("content-type")
+        or ""
+    ).lower()
     form: dict[str, str] = {}
     if content_type.startswith("application/json"):
         try:
@@ -360,12 +349,14 @@ def _form_data(request: Request) -> dict[str, str]:
                 text = _form_value(value)
                 if text is not None:
                     form[str(key)] = text
+    elif getattr(request, "POST", None):
+        form = {key: request.POST[key] for key in request.POST}
     else:
         form = {
             key: values[-1] for key, values in parse_qs(body or "", keep_blank_values=True).items()
         }
     if not form.get("csrf"):
-        header_token = request.headers.get("x-csrf-token") or ""
+        header_token = headers.get("X-CSRF-Token") or headers.get("x-csrf-token") or ""
         if header_token:
             form["csrf"] = header_token
     return form
@@ -386,15 +377,15 @@ def _form_date(form: dict[str, str], key: str, message: str) -> date:
         raise ValueError(message) from None
 
 
-async def _title_from_path(request: Request, organization: Organization) -> FinancialTitle | None:
+def _title_from_path(title_id_raw: str, organization: Organization) -> FinancialTitle | None:
     try:
-        title_id = UUID(request.path_params["title_id"])
-    except KeyError, ValueError:
+        title_id = UUID(str(title_id_raw))
+    except ValueError:
         return None
-    return await get_title(organization, title_id)
+    return get_title(organization, title_id)
 
 
-def _csrf_from_auth(request: Request) -> str:
+def _csrf_from_auth(request: HttpRequest) -> str:
     cookie_value = _cookie_value(request, COOKIE_CSRF)
     if not cookie_value:
         return ""
@@ -420,8 +411,8 @@ def _journal_lines_from_form(form: dict[str, str]) -> list[tuple[UUID, Decimal, 
 # --- Páginas ----------------------------------------------------------------------------
 
 
-async def _render_accounts(
-    request: Request,
+def _render_accounts(
+    request: HttpRequest,
     current: CurrentUser,
     organization: Organization,
     error: str | None = None,
@@ -429,20 +420,18 @@ async def _render_accounts(
     form: dict[str, str] | None = None,
     *,
     status: int = 200,
-) -> Response:
+) -> HttpResponse:
     editing = None
     if editing_account is not None:
         editing = account_row(editing_account, Decimal("0"))
         del editing["balance"]
-    return await _inertia(
+    return _inertia(
         request,
         "Accounts",
         {
             "accounts": [
                 account_row(account, balance)
-                for account, balance in await get_account_balances(
-                    organization, include_inactive=True
-                )
+                for account, balance in get_account_balances(organization, include_inactive=True)
             ],
             "editing_account": editing,
             "form": clean_form(form),
@@ -455,17 +444,17 @@ async def _render_accounts(
     )
 
 
-async def _render_categories(
-    request: Request,
+def _render_categories(
+    request: HttpRequest,
     current: CurrentUser,
     organization: Organization,
     error: str | None = None,
     form: dict[str, str] | None = None,
     *,
     status: int = 200,
-) -> Response:
-    categories = await active_categories(organization)
-    return await _inertia(
+) -> HttpResponse:
+    categories = active_categories(organization)
+    return _inertia(
         request,
         "Categories",
         {
@@ -486,7 +475,7 @@ async def _render_categories(
                     "name": parent.name,
                     "transaction_type": parent.transaction_type,
                 }
-                for parent in await synthetic_root_categories(organization)
+                for parent in synthetic_root_categories(organization)
             ],
             "form": clean_form(form),
             "errors": _errors(error),
@@ -498,8 +487,8 @@ async def _render_categories(
     )
 
 
-async def _render_counterparties(
-    request: Request,
+def _render_counterparties(
+    request: HttpRequest,
     current: CurrentUser,
     organization: Organization,
     *,
@@ -509,7 +498,7 @@ async def _render_counterparties(
     error: str | None = None,
     message: str | None = None,
     editing: bool = False,
-) -> Response:
+) -> HttpResponse:
     if role not in {"all", "customer", "supplier"}:
         role = "all"
     if status not in {"all", "active", "inactive"}:
@@ -521,7 +510,7 @@ async def _render_counterparties(
             "is_supplier": "true" if role == "supplier" else "",
         }
     number = _page_number(request)
-    rows = await list_counterparties(
+    rows = list_counterparties(
         organization,
         role=role,
         status=status,
@@ -529,12 +518,10 @@ async def _render_counterparties(
         offset=(number - 1) * PAGE_SIZE,
     )
     contacts = rows[:PAGE_SIZE]
-    params = {
-        key: value for key in ("role", "status") if (value := request.query_params.get(key, ""))
-    }
+    params = {key: value for key in ("role", "status") if (value := request.GET.get(key, ""))}
     pagination = PageInfo(number, number > 1, len(rows) > PAGE_SIZE, params)
     filters = urlencode({"role": role, "status": status})
-    return await _inertia(
+    return _inertia(
         request,
         "Contacts",
         {
@@ -572,8 +559,8 @@ async def _render_counterparties(
     )
 
 
-async def _render_transactions(
-    request: Request,
+def _render_transactions(
+    request: HttpRequest,
     current: CurrentUser,
     organization: Organization,
     error: str | None = None,
@@ -581,8 +568,8 @@ async def _render_transactions(
     default_type: str = "income",
     *,
     status: int = 200,
-) -> Response:
-    transactions, pagination = await _paginate(transactions_query(organization), request)
+) -> HttpResponse:
+    transactions, pagination = _paginate(transactions_query(organization), request)
     rows = []
     for item in transactions:
         row = movement_row(item)
@@ -595,17 +582,15 @@ async def _render_transactions(
         )
         row["reversal_key"] = str(uuid4())
         rows.append(row)
-    return await _inertia(
+    return _inertia(
         request,
         "Transactions",
         {
             "operation_key": str(uuid4()),
             "today": date.today().isoformat(),
-            "accounts": [
-                account_option(account) for account in await active_accounts(organization)
-            ],
+            "accounts": [account_option(account) for account in active_accounts(organization)],
             "categories": [
-                category_option(category) for category in await analytic_categories(organization)
+                category_option(category) for category in analytic_categories(organization)
             ],
             "transactions": rows,
             "pagination": pagination.as_props(),
@@ -629,8 +614,8 @@ PAYMENT_METHODS = [
 ]
 
 
-async def _render_title_register(
-    request: Request,
+def _render_title_register(
+    request: HttpRequest,
     current: CurrentUser,
     organization: Organization,
     title_type: str,
@@ -638,9 +623,9 @@ async def _render_title_register(
     form: dict[str, str] | None = None,
     *,
     status: int = 200,
-) -> Response:
+) -> HttpResponse:
     """Renderiza títulos próprios, sem consultar o extrato de transações."""
-    query_params = request.query_params
+    query_params = request.GET
     search = query_params.get("q", "").strip()[:120]
     title_status = query_params.get("status", "open")
     if title_status not in {"open", "partial", "settled", "overdue", "cancelled", "all"}:
@@ -655,8 +640,6 @@ async def _render_title_register(
     today = date.today()
     base_query = titles_query(organization, title_type)
     if search:
-        from tortoise.expressions import Q
-
         base_query = base_query.filter(
             Q(description__icontains=search) | Q(counterparty__name__icontains=search)
         )
@@ -668,7 +651,7 @@ async def _render_title_register(
         base_query = base_query.filter(status=title_status)
     elif title_status == "overdue":
         base_query = base_query.filter(status__in=["open", "partial"], due_date__lt=today)
-    titles, pagination = await _paginate(
+    titles, pagination = _paginate(
         base_query.select_related("account", "category", "counterparty").order_by(
             "due_date", "-created_at"
         ),
@@ -676,11 +659,11 @@ async def _render_title_register(
         keep=("status", "q", "due_from", "due_to"),
     )
     is_payable = title_type == "payable"
-    all_titles = await unsettled_titles(organization, title_type)
-    all_balances = await title_balances(all_titles)
+    all_titles = unsettled_titles(organization, title_type)
+    all_balances = title_balances(all_titles)
     overdue_titles = [item for item in all_titles if item.due_date < today]
-    balances = await title_balances(titles)
-    settlement_ids = await title_ids_with_settlements(item.id for item in titles)
+    balances = title_balances(titles)
+    settlement_ids = title_ids_with_settlements(item.id for item in titles)
     rows = []
     for item in titles:
         state = (
@@ -694,23 +677,21 @@ async def _render_title_register(
         row["operation_key"] = str(uuid4())
         rows.append(row)
     target = "/payables" if is_payable else "/receivables"
-    return await _inertia(
+    return _inertia(
         request,
         "Titles",
         {
             "title_type": title_type,
-            "accounts": [
-                account_option(account) for account in await active_accounts(organization)
-            ],
+            "accounts": [account_option(account) for account in active_accounts(organization)],
             "categories": [
                 category_option(category)
-                for category in await analytic_categories(
+                for category in analytic_categories(
                     organization, "expense" if is_payable else "income"
                 )
             ],
             "counterparties": [
                 {"name": contact.name, "trade_name": contact.trade_name or ""}
-                for contact in await list_counterparties(
+                for contact in list_counterparties(
                     organization,
                     role="supplier" if is_payable else "customer",
                     status="active",
@@ -745,19 +726,19 @@ async def _render_title_register(
     )
 
 
-async def _render_accounting(
-    request: Request,
+def _render_accounting(
+    request: HttpRequest,
     current: CurrentUser,
     organization: Organization,
     error: str | None = None,
     open_drawer: str | None = None,
     *,
     status: int = 200,
-) -> Response:
-    entries, pagination = await _paginate(journal_entries_query(organization), request)
+) -> HttpResponse:
+    entries, pagination = _paginate(journal_entries_query(organization), request)
     # Todas as linhas dos lançamentos exibidos numa só query (antes: uma por lançamento).
-    lines_by_entry = await journal_lines_by_entry(entry.id for entry in entries)
-    reversals = await reversed_entry_ids(organization)
+    lines_by_entry = journal_lines_by_entry(entry.id for entry in entries)
+    reversals = reversed_entry_ids(organization)
     entry_rows = []
     for entry in entries:
         lines = lines_by_entry.get(entry.id, [])
@@ -783,7 +764,7 @@ async def _render_accounting(
                 ],
             }
         )
-    return await _inertia(
+    return _inertia(
         request,
         "Accounting",
         {
@@ -791,7 +772,7 @@ async def _render_accounting(
             "today": date.today().isoformat(),
             "accounts": [
                 ledger_row(account, balance)
-                for account, balance in await get_ledger_balances(organization)
+                for account, balance in get_ledger_balances(organization)
             ],
             "entries": entry_rows,
             "pagination": pagination.as_props(),
@@ -805,8 +786,8 @@ async def _render_accounting(
     )
 
 
-async def _render_members(
-    request: Request,
+def _render_members(
+    request: HttpRequest,
     current: CurrentUser,
     organization: Organization,
     *,
@@ -814,9 +795,9 @@ async def _render_members(
     message: str | None = None,
     form: dict[str, str] | None = None,
     status: int = 200,
-) -> Response:
+) -> HttpResponse:
     me = current[1]
-    return await _inertia(
+    return _inertia(
         request,
         "Members",
         {
@@ -829,7 +810,7 @@ async def _render_members(
                     "is_active": member.is_active,
                     "is_me": member.id == me.id,
                 }
-                for member in await list_members(organization)
+                for member in list_members(organization)
             ],
             "roles": [[key, label] for key, label in ROLE_LABELS.items()],
             "role_descriptions": ROLE_DESCRIPTIONS,

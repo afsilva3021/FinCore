@@ -5,9 +5,8 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from tortoise.exceptions import IntegrityError
-from tortoise.functions import Sum
-from tortoise.transactions import in_transaction
+from django.db import IntegrityError, transaction
+from django.db.models import Sum
 
 from fincore.domain.money import parse_brl
 from fincore.infrastructure.models import (
@@ -46,17 +45,17 @@ def parse_opening_balance(value: str) -> Decimal:
     )
 
 
-async def _system_account(
+def _system_account(
     organization: Organization,
     user: User,
     code: str,
     name: str,
     account_type: str,
 ) -> LedgerAccount:
-    account = await LedgerAccount.get_or_none(organization=organization, code=code)
+    account = LedgerAccount.objects.filter(organization=organization, code=code).first()
     if account:
         return account
-    return await LedgerAccount.create(
+    return LedgerAccount.objects.create(
         organization=organization,
         created_by=user,
         code=code,
@@ -65,7 +64,7 @@ async def _system_account(
     )
 
 
-async def _create_journal(
+def _create_journal(
     *,
     organization: Organization,
     user: User,
@@ -76,14 +75,14 @@ async def _create_journal(
     source_transaction: FinancialTransaction | None = None,
 ) -> JournalEntry:
     if source_transaction is not None:
-        existing = await JournalEntry.get_or_none(source_transaction=source_transaction)
+        existing = JournalEntry.objects.filter(source_transaction=source_transaction).first()
         if existing:
             return existing
-    existing = await JournalEntry.get_or_none(idempotency_key=idempotency_key)
+    existing = JournalEntry.objects.filter(idempotency_key=idempotency_key).first()
     if existing:
         return existing
     posted_at = datetime.now(UTC)
-    entry = await JournalEntry.create(
+    entry = JournalEntry.objects.create(
         idempotency_key=idempotency_key,
         organization=organization,
         created_by=user,
@@ -93,7 +92,7 @@ async def _create_journal(
         status="posted",
         posted_at=posted_at,
     )
-    await JournalEntryLine.bulk_create(
+    JournalEntryLine.objects.bulk_create(
         [
             JournalEntryLine(
                 journal_entry=entry,
@@ -108,24 +107,25 @@ async def _create_journal(
     return entry
 
 
-async def _ensure_financial_ledger_account(
+def _ensure_financial_ledger_account(
     organization: Organization, user: User, account: FinancialAccount
 ) -> LedgerAccount:
     if account.ledger_account_id:
-        return await LedgerAccount.get(id=account.ledger_account_id, organization=organization)
-    ledger_account = await LedgerAccount.create(
+        return LedgerAccount.objects.get(id=account.ledger_account_id, organization=organization)
+    ledger_account = LedgerAccount.objects.create(
         organization=organization,
         created_by=user,
         code=f"FIN-{uuid4().hex[:12].upper()}",
         name=account.name,
         account_type="asset",
     )
-    await FinancialAccount.filter(id=account.id).update(ledger_account_id=ledger_account.id)
+    FinancialAccount.objects.filter(id=account.id).update(ledger_account_id=ledger_account.id)
+    account.ledger_account_id = ledger_account.id
     if account.opening_balance:
-        equity = await _system_account(
+        equity = _system_account(
             organization, user, "SYS-EQUITY", "Patrimônio de abertura", "equity"
         )
-        await _create_journal(
+        _create_journal(
             organization=organization,
             user=user,
             idempotency_key=uuid5(NAMESPACE_URL, f"fincore:opening:{account.id}"),
@@ -139,28 +139,28 @@ async def _ensure_financial_ledger_account(
     return ledger_account
 
 
-async def _create_movement_journal(
+def _create_movement_journal(
     organization: Organization, user: User, movement: FinancialTransaction
 ) -> JournalEntry | None:
     if movement.status != "settled" or movement.transaction_type == "transfer_in":
         return None
-    existing = await JournalEntry.get_or_none(source_transaction=movement)
+    existing = JournalEntry.objects.filter(source_transaction=movement).first()
     if existing:
         return existing
-    source_account = await FinancialAccount.get(id=movement.account_id, organization=organization)
-    source_ledger = await _ensure_financial_ledger_account(organization, user, source_account)
+    source_account = FinancialAccount.objects.get(id=movement.account_id, organization=organization)
+    source_ledger = _ensure_financial_ledger_account(organization, user, source_account)
     if movement.transaction_type == "transfer_out":
-        target_movement = await FinancialTransaction.get_or_none(
+        target_movement = FinancialTransaction.objects.filter(
             organization=organization,
             transfer_id=movement.transfer_id,
             transaction_type="transfer_in",
-        )
+        ).first()
         if target_movement is None:
             raise ValueError("A transferência não possui o movimento de destino.")
-        target_account = await FinancialAccount.get(
+        target_account = FinancialAccount.objects.get(
             id=target_movement.account_id, organization=organization
         )
-        target_ledger = await _ensure_financial_ledger_account(organization, user, target_account)
+        target_ledger = _ensure_financial_ledger_account(organization, user, target_account)
         lines = [
             (target_ledger, movement.amount, Decimal("0.00")),
             (source_ledger, Decimal("0.00"), movement.amount),
@@ -169,16 +169,16 @@ async def _create_movement_journal(
     else:
         category = None
         if movement.category_id:
-            category = await Category.get_or_none(
+            category = Category.objects.filter(
                 id=movement.category_id, organization=organization
-            )
+            ).first()
         if category and category.ledger_account_id:
-            category_ledger = await LedgerAccount.get(id=category.ledger_account_id)
+            category_ledger = LedgerAccount.objects.get(id=category.ledger_account_id)
         else:
             code = "SYS-REV" if movement.transaction_type == "income" else "SYS-EXP"
             name = "Receitas sem categoria" if code == "SYS-REV" else "Despesas sem categoria"
             kind = "revenue" if code == "SYS-REV" else "expense"
-            category_ledger = await _system_account(organization, user, code, name, kind)
+            category_ledger = _system_account(organization, user, code, name, kind)
         if movement.transaction_type == "income":
             lines = [
                 (source_ledger, movement.amount, Decimal("0.00")),
@@ -190,7 +190,7 @@ async def _create_movement_journal(
                 (source_ledger, Decimal("0.00"), movement.amount),
             ]
         description = movement.description
-    return await _create_journal(
+    return _create_journal(
         organization=organization,
         user=user,
         idempotency_key=uuid5(NAMESPACE_URL, f"fincore:transaction:{movement.id}"),
@@ -201,7 +201,7 @@ async def _create_movement_journal(
     )
 
 
-async def create_account(
+def create_account(
     organization: Organization,
     user: User,
     name: str,
@@ -229,15 +229,15 @@ async def create_account(
         raise ValueError("A conta deve ter até 30 caracteres.")
     if opening_balance < 0 or opening_balance > Decimal("9999999999999.99"):
         raise ValueError("O saldo inicial não pode ser negativo.")
-    async with in_transaction():
-        ledger_account = await LedgerAccount.create(
+    with transaction.atomic():
+        ledger_account = LedgerAccount.objects.create(
             organization=organization,
             created_by=user,
             code=f"FIN-{uuid4().hex[:12].upper()}",
             name=name,
             account_type="asset",
         )
-        account = await FinancialAccount.create(
+        account = FinancialAccount.objects.create(
             organization=organization,
             created_by=user,
             ledger_account=ledger_account,
@@ -250,10 +250,10 @@ async def create_account(
             opening_balance=opening_balance.quantize(CENT),
         )
         if opening_balance:
-            equity = await _system_account(
+            equity = _system_account(
                 organization, user, "SYS-EQUITY", "Patrimônio de abertura", "equity"
             )
-            await _create_journal(
+            _create_journal(
                 organization=organization,
                 user=user,
                 idempotency_key=uuid5(NAMESPACE_URL, f"fincore:opening:{account.id}"),
@@ -267,7 +267,7 @@ async def create_account(
     return account
 
 
-async def update_account(
+def update_account(
     organization: Organization,
     account_id: UUID,
     name: str,
@@ -278,7 +278,11 @@ async def update_account(
     account_number: str | None = None,
 ) -> FinancialAccount:
     """Atualiza os dados cadastrais sem alterar o saldo ou o diário contábil."""
-    account = await FinancialAccount.get_or_none(id=account_id, organization=organization)
+    account = (
+        FinancialAccount.objects.filter(id=account_id, organization=organization)
+        .select_related("ledger_account")
+        .first()
+    )
     if account is None:
         raise ValueError("Conta não encontrada.")
     if not name or len(name) > 120 or account_type not in {"bank", "cash", "wallet"}:
@@ -300,14 +304,14 @@ async def update_account(
     if account_number and len(account_number) > 30:
         raise ValueError("A conta deve ter até 30 caracteres.")
 
-    async with in_transaction():
+    with transaction.atomic():
         account.name = name.strip()
         account.account_type = account_type
         account.bank_name = bank_name or None
         account.bank_code = bank_code or None
         account.branch_number = branch_number or None
         account.account_number = account_number or None
-        await account.save(
+        account.save(
             update_fields=[
                 "name",
                 "account_type",
@@ -317,25 +321,24 @@ async def update_account(
                 "account_number",
             ]
         )
-        ledger_account = await account.ledger_account
-        if ledger_account is not None:
-            ledger_account.name = account.name
-            await ledger_account.save(update_fields=["name"])
+        if account.ledger_account is not None:
+            account.ledger_account.name = account.name
+            account.ledger_account.save(update_fields=["name"])
     return account
 
 
-async def set_account_active(
+def set_account_active(
     organization: Organization, account_id: UUID, is_active: bool
 ) -> FinancialAccount:
-    account = await FinancialAccount.get_or_none(id=account_id, organization=organization)
+    account = FinancialAccount.objects.filter(id=account_id, organization=organization).first()
     if account is None:
         raise ValueError("Conta não encontrada.")
     account.is_active = is_active
-    await account.save(update_fields=["is_active"])
+    account.save(update_fields=["is_active"])
     return account
 
 
-async def create_category(
+def create_category(
     organization: Organization,
     user: User,
     name: str,
@@ -350,7 +353,9 @@ async def create_category(
     parent = None
     ledger_parent = None
     if parent_id:
-        parent = await Category.get_or_none(id=parent_id, organization=organization, is_active=True)
+        parent = Category.objects.filter(
+            id=parent_id, organization=organization, is_active=True
+        ).first()
         if (
             parent is None
             or parent.category_kind != "synthetic"
@@ -363,11 +368,11 @@ async def create_category(
                 "Subcategorias devem ser analíticas; grupos sintéticos ficam no nível superior."
             )
         if parent.ledger_account_id:
-            ledger_parent = await LedgerAccount.get(id=parent.ledger_account_id)
+            ledger_parent = LedgerAccount.objects.get(id=parent.ledger_account_id)
     account_type = "revenue" if transaction_type == "income" else "expense"
     code_prefix = "CAT-REV" if transaction_type == "income" else "CAT-EXP"
-    async with in_transaction():
-        ledger_account = await LedgerAccount.create(
+    with transaction.atomic():
+        ledger_account = LedgerAccount.objects.create(
             organization=organization,
             created_by=user,
             code=f"{code_prefix}-{uuid4().hex[:10].upper()}",
@@ -376,7 +381,7 @@ async def create_category(
             parent=ledger_parent,
             is_synthetic=category_kind == "synthetic",
         )
-        return await Category.create(
+        return Category.objects.create(
             organization=organization,
             created_by=user,
             ledger_account=ledger_account,
@@ -387,7 +392,7 @@ async def create_category(
         )
 
 
-async def create_movement(
+def create_movement(
     *,
     organization: Organization,
     user: User,
@@ -405,35 +410,35 @@ async def create_movement(
         raise ValueError("Confira o tipo e a descrição da movimentação.")
     if amount <= 0 or amount > Decimal("9999999999999.99"):
         raise ValueError("O valor deve ser maior que zero e respeitar o limite permitido.")
-    account = await FinancialAccount.get_or_none(
+    account = FinancialAccount.objects.filter(
         id=account_id, organization=organization, is_active=True
-    )
+    ).first()
     if account is None:
         raise ValueError("Selecione uma conta desta organização.")
     category = None
     if category_id:
-        category = await Category.get_or_none(
+        category = Category.objects.filter(
             id=category_id,
             organization=organization,
             transaction_type=transaction_type,
             is_active=True,
-        )
+        ).first()
         if category is None:
             raise ValueError("Selecione uma categoria válida para este tipo.")
         if category.category_kind != "analytic":
             raise ValueError("Selecione uma categoria analítica para a movimentação.")
-    existing = await FinancialTransaction.get_or_none(
+    existing = FinancialTransaction.objects.filter(
         operation_key=operation_key, organization=organization
-    )
+    ).first()
     if existing:
         if existing.status == "settled":
-            await _create_movement_journal(organization, user, existing)
+            _create_movement_journal(organization, user, existing)
         return existing
-    if await FinancialTransaction.exists(operation_key=operation_key):
+    if FinancialTransaction.objects.filter(operation_key=operation_key).exists():
         raise ValueError("Esta chave de operação já foi utilizada.")
     try:
-        async with in_transaction():
-            movement = await FinancialTransaction.create(
+        with transaction.atomic():
+            movement = FinancialTransaction.objects.create(
                 operation_key=operation_key,
                 organization=organization,
                 account=account,
@@ -449,18 +454,18 @@ async def create_movement(
                 status="settled" if settled else "open",
             )
             if settled:
-                await _create_movement_journal(organization, user, movement)
+                _create_movement_journal(organization, user, movement)
         return movement
     except IntegrityError:
-        duplicate = await FinancialTransaction.get_or_none(
+        duplicate = FinancialTransaction.objects.filter(
             operation_key=operation_key, organization=organization
-        )
+        ).first()
         if duplicate:
             return duplicate
         raise ValueError("Esta chave de operação já foi utilizada.") from None
 
 
-async def create_transfer(
+def create_transfer(
     *,
     organization: Organization,
     user: User,
@@ -477,23 +482,25 @@ async def create_transfer(
         raise ValueError("O valor deve ser maior que zero e respeitar o limite permitido.")
     if not description or len(description) > 240:
         raise ValueError("Informe uma descrição de até 240 caracteres.")
-    existing = await FinancialTransaction.get_or_none(
+    existing = FinancialTransaction.objects.filter(
         operation_key=operation_key, organization=organization
-    )
+    ).first()
     if existing:
         return existing.transfer_id or existing.id
-    if await FinancialTransaction.exists(operation_key=operation_key):
+    if FinancialTransaction.objects.filter(operation_key=operation_key).exists():
         raise ValueError("Esta chave de operação já foi utilizada.")
-    source = await FinancialAccount.filter(
-        id__in=[source_id, target_id], organization=organization, is_active=True
-    ).all()
+    source = list(
+        FinancialAccount.objects.filter(
+            id__in=[source_id, target_id], organization=organization, is_active=True
+        )
+    )
     accounts = {account.id: account for account in source}
     if source_id not in accounts or target_id not in accounts:
         raise ValueError("As duas contas precisam pertencer à organização atual.")
     transfer_id = uuid4()
     try:
-        async with in_transaction():
-            source_movement = await FinancialTransaction.create(
+        with transaction.atomic():
+            source_movement = FinancialTransaction.objects.create(
                 operation_key=operation_key,
                 organization=organization,
                 account=accounts[source_id],
@@ -507,7 +514,7 @@ async def create_transfer(
                 settled_at=datetime.now(UTC),
                 status="settled",
             )
-            await FinancialTransaction.create(
+            FinancialTransaction.objects.create(
                 organization=organization,
                 account=accounts[target_id],
                 created_by=user,
@@ -520,21 +527,21 @@ async def create_transfer(
                 settled_at=datetime.now(UTC),
                 status="settled",
             )
-            await _create_movement_journal(organization, user, source_movement)
+            _create_movement_journal(organization, user, source_movement)
     except IntegrityError:
-        duplicate = await FinancialTransaction.get_or_none(
+        duplicate = FinancialTransaction.objects.filter(
             operation_key=operation_key, organization=organization
-        )
+        ).first()
         if duplicate:
             return duplicate.transfer_id or duplicate.id
         raise ValueError("Esta chave de operação já foi utilizada.") from None
     return transfer_id
 
 
-async def settle_movement(organization: Organization, user: User, transaction_id: UUID) -> bool:
-    async with in_transaction():
+def settle_movement(organization: Organization, user: User, transaction_id: UUID) -> bool:
+    with transaction.atomic():
         movement = (
-            await FinancialTransaction.filter(
+            FinancialTransaction.objects.filter(
                 id=transaction_id, organization=organization, status="open"
             )
             .select_for_update()
@@ -543,17 +550,17 @@ async def settle_movement(organization: Organization, user: User, transaction_id
         if movement is None:
             return False
         settled_at = datetime.now(UTC)
-        await FinancialTransaction.filter(id=movement.id, organization=organization).update(
+        FinancialTransaction.objects.filter(id=movement.id, organization=organization).update(
             status="settled", settled_at=settled_at, settled_by_id=user.id
         )
         movement.status = "settled"
         movement.settled_at = settled_at
         movement.settled_by_id = user.id
-        await _create_movement_journal(organization, user, movement)
+        _create_movement_journal(organization, user, movement)
     return True
 
 
-async def reverse_movement(
+def reverse_movement(
     organization: Organization,
     user: User,
     transaction_id: UUID,
@@ -561,14 +568,14 @@ async def reverse_movement(
     competence_date: date,
 ) -> FinancialTransaction:
     """Adds a compensating movement and journal while preserving the posted original."""
-    existing_key = await FinancialTransaction.get_or_none(
+    existing_key = FinancialTransaction.objects.filter(
         operation_key=operation_key, organization=organization
-    )
+    ).first()
     if existing_key:
         return existing_key
-    async with in_transaction():
+    with transaction.atomic():
         selected = (
-            await FinancialTransaction.filter(
+            FinancialTransaction.objects.filter(
                 id=transaction_id, organization=organization, status="settled"
             )
             .select_for_update()
@@ -579,7 +586,7 @@ async def reverse_movement(
         original = selected
         if selected.transaction_type == "transfer_in":
             original = (
-                await FinancialTransaction.filter(
+                FinancialTransaction.objects.filter(
                     organization=organization,
                     transfer_id=selected.transfer_id,
                     transaction_type="transfer_out",
@@ -589,21 +596,21 @@ async def reverse_movement(
             )
             if original is None:
                 raise ValueError("A transferência original está incompleta.")
-        if await FinancialTransaction.filter(reversal_of=original).exists():
+        if FinancialTransaction.objects.filter(reversal_of=original).exists():
             raise ValueError("Esta movimentação já possui estorno.")
-        if await FinancialTransaction.exists(operation_key=operation_key):
+        if FinancialTransaction.objects.filter(operation_key=operation_key).exists():
             raise ValueError("Esta chave de operação já foi utilizada.")
 
         if original.transaction_type == "transfer_out":
-            incoming = await FinancialTransaction.get_or_none(
+            incoming = FinancialTransaction.objects.filter(
                 organization=organization,
                 transfer_id=original.transfer_id,
                 transaction_type="transfer_in",
-            )
+            ).first()
             if incoming is None:
                 raise ValueError("A transferência original está incompleta.")
             reverse_transfer_id = uuid4()
-            movement = await FinancialTransaction.create(
+            movement = FinancialTransaction.objects.create(
                 operation_key=operation_key,
                 organization=organization,
                 account_id=incoming.account_id,
@@ -618,7 +625,7 @@ async def reverse_movement(
                 settled_at=datetime.now(UTC),
                 status="settled",
             )
-            await FinancialTransaction.create(
+            FinancialTransaction.objects.create(
                 organization=organization,
                 account_id=original.account_id,
                 created_by=user,
@@ -633,7 +640,7 @@ async def reverse_movement(
             )
         else:
             reverse_type = "expense" if original.transaction_type == "income" else "income"
-            movement = await FinancialTransaction.create(
+            movement = FinancialTransaction.objects.create(
                 operation_key=operation_key,
                 organization=organization,
                 account_id=original.account_id,
@@ -647,25 +654,24 @@ async def reverse_movement(
                 settled_at=datetime.now(UTC),
                 status="settled",
             )
-        await _create_movement_journal(organization, user, movement)
+        _create_movement_journal(organization, user, movement)
         return movement
 
 
-async def get_account_balances(
+def get_account_balances(
     organization: Organization,
     *,
     include_inactive: bool = False,
 ) -> list[tuple[FinancialAccount, Decimal]]:
-    query = FinancialAccount.filter(organization=organization)
+    query = FinancialAccount.objects.filter(organization=organization)
     if not include_inactive:
         query = query.filter(is_active=True)
-    accounts = await query.all()
+    accounts = list(query)
     # Soma no banco por conta e tipo (antes: todas as movimentações em memória).
     rows = (
-        await FinancialTransaction.filter(organization=organization, status="settled")
+        FinancialTransaction.objects.filter(organization=organization, status="settled")
+        .values("account_id", "transaction_type")
         .annotate(total=Sum("amount"))
-        .group_by("account_id", "transaction_type")
-        .values("account_id", "transaction_type", "total")
     )
     changes: dict[UUID, Decimal] = {}
     for row in rows:
@@ -679,18 +685,20 @@ async def get_account_balances(
     ]
 
 
-async def backfill_settled_movement_journals() -> int:
+def backfill_settled_movement_journals() -> int:
     """Idempotently creates ledger entries missing for previously settled movements."""
-    movements = await FinancialTransaction.filter(status="settled").order_by("created_at")
+    movements = list(
+        FinancialTransaction.objects.filter(status="settled")
+        .select_related("organization", "created_by")
+        .order_by("created_at")
+    )
     created = 0
     for movement in movements:
         if movement.transaction_type == "transfer_in":
             continue
-        if await JournalEntry.exists(source_transaction=movement):
+        if JournalEntry.objects.filter(source_transaction=movement).exists():
             continue
-        async with in_transaction():
-            organization = await movement.organization
-            user = await movement.created_by
-            await _create_movement_journal(organization, user, movement)
+        with transaction.atomic():
+            _create_movement_journal(movement.organization, movement.created_by, movement)
         created += 1
     return created

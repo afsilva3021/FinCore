@@ -11,13 +11,13 @@ class CepLookupError(ValueError):
         self.status_code = status_code
 
 
-async def lookup_cep(value: str) -> dict[str, str]:
+def lookup_cep(value: str) -> dict[str, str]:
     cep = re.sub(r"\D", "", value)
     if len(cep) != 8:
         raise CepLookupError("Informe um CEP com oito dígitos.", 400)
     try:
-        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
-            response = await client.get(f"https://viacep.com.br/ws/{cep}/json/")
+        with httpx.Client(timeout=5.0, follow_redirects=False) as client:
+            response = client.get(f"https://viacep.com.br/ws/{cep}/json/")
             response.raise_for_status()
             payload = response.json()
     except (httpx.HTTPError, ValueError) as exc:

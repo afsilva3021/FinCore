@@ -7,8 +7,8 @@ from uuid import uuid4
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, VerifyMismatchError
-from tortoise.expressions import F
-from tortoise.transactions import in_transaction
+from django.db import connection, transaction
+from django.db.models import F
 
 from fincore.infrastructure.models import (
     LedgerAccount,
@@ -68,7 +68,7 @@ def validate_password(password: str, *, email: str = "", full_name: str = "") ->
         raise ValueError(" ".join(problems))
 
 
-async def register_user(full_name: str, email: str, password: str, organization_name: str) -> User:
+def register_user(full_name: str, email: str, password: str, organization_name: str) -> User:
     """Cria uma organização e seu usuário proprietário."""
     if (
         not full_name
@@ -81,15 +81,15 @@ async def register_user(full_name: str, email: str, password: str, organization_
         raise ValueError("Confira nome, e-mail e organização.")
     validate_password(password, email=email, full_name=full_name)
 
-    async with in_transaction():
-        organization = await Organization.create(name=organization_name)
-        user = await User.create(
+    with transaction.atomic():
+        organization = Organization.objects.create(name=organization_name)
+        user = User.objects.create(
             full_name=full_name,
             email=email.lower(),
             password_hash=password_hasher.hash(password),
         )
-        await Membership.create(user=user, organization=organization, role="owner")
-        await LedgerAccount.bulk_create(
+        Membership.objects.create(user=user, organization=organization, role="owner")
+        LedgerAccount.objects.bulk_create(
             [
                 LedgerAccount(
                     organization=organization,
@@ -117,18 +117,20 @@ async def register_user(full_name: str, email: str, password: str, organization_
     return user
 
 
-async def authenticate(email: str, password: str) -> tuple[User, Membership] | None:
+def authenticate(email: str, password: str) -> tuple[User, Membership] | None:
     """Valida credenciais e retorna a primeira organização ativa do usuário."""
-    user = await User.get_or_none(email=email.lower(), is_active=True)
+    user = User.objects.filter(email=email.lower(), is_active=True).first()
     try:
         password_hasher.verify(user.password_hash if user else _DUMMY_HASH, password)
     except VerifyMismatchError, VerificationError:
         return None
     if user is None:
         return None
-    membership = await Membership.filter(
-        user=user, is_active=True, organization__is_active=True
-    ).first()
+    membership = (
+        Membership.objects.filter(user=user, is_active=True, organization__is_active=True)
+        .select_related("organization")
+        .first()
+    )
     if membership is None:
         return None
     return user, membership
@@ -147,28 +149,30 @@ def _throttle_keys(email: str, ip: str | None) -> list[tuple[str, int]]:
     return keys
 
 
-async def _locked_minutes(keys: list[tuple[str, int]], now: datetime) -> int:
-    rows = await LoginThrottle.filter(
-        key__in=[key for key, _ in keys], locked_until__gt=now
-    ).values_list("locked_until", flat=True)
+def _locked_minutes(keys: list[tuple[str, int]], now: datetime) -> int:
+    rows = list(
+        LoginThrottle.objects.filter(
+            key__in=[key for key, _ in keys], locked_until__gt=now
+        ).values_list("locked_until", flat=True)
+    )
     if not rows:
         return 0
     remaining = max(rows) - now
     return max(1, int(remaining.total_seconds() // 60) + 1)
 
 
-async def _register_failure(keys: list[tuple[str, int]], now: datetime) -> None:
-    async with in_transaction() as connection:
+def _register_failure(keys: list[tuple[str, int]], now: datetime) -> None:
+    table = connection.ops.quote_name(LoginThrottle._meta.db_table)
+    with transaction.atomic():
         for key, limit in keys:
             # Upsert evita corrida entre duas primeiras falhas simultâneas na mesma chave.
-            await connection.execute_query(
-                "INSERT INTO loginthrottle (id, key, failures, window_started_at, updated_at) "
-                "VALUES ($1, $2, 0, $3, $3) ON CONFLICT (key) DO NOTHING",
-                [str(uuid4()), key, now],
-            )
-            throttle = (
-                await LoginThrottle.filter(key=key).using_db(connection).select_for_update().get()
-            )
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"INSERT INTO {table} (id, key, failures, window_started_at, updated_at) "
+                    "VALUES (%s, %s, 0, %s, %s) ON CONFLICT (key) DO NOTHING",
+                    [str(uuid4()), key, now, now],
+                )
+            throttle = LoginThrottle.objects.select_for_update().get(key=key)
             if now - throttle.window_started_at > LOGIN_WINDOW:
                 throttle.failures = 0
                 throttle.window_started_at = now
@@ -176,10 +180,10 @@ async def _register_failure(keys: list[tuple[str, int]], now: datetime) -> None:
             throttle.failures += 1
             if throttle.failures >= limit:
                 throttle.locked_until = now + LOGIN_LOCK
-            await throttle.save(using_db=connection)
+            throttle.save()
 
 
-async def login_with_throttle(email: str, password: str, ip: str | None) -> LoginResult:
+def login_with_throttle(email: str, password: str, ip: str | None) -> LoginResult:
     """Autentica com bloqueio temporário após falhas repetidas por e-mail ou por IP.
 
     O bloqueio vale para o e-mail digitado mesmo que ele não exista, então a resposta
@@ -187,18 +191,18 @@ async def login_with_throttle(email: str, password: str, ip: str | None) -> Logi
     """
     now = datetime.now(UTC)
     keys = _throttle_keys(email, ip)
-    locked = await _locked_minutes(keys, now)
+    locked = _locked_minutes(keys, now)
     if locked:
         return LoginResult(session=None, locked_minutes=locked)
-    session = await authenticate(email.strip(), password)
+    session = authenticate(email.strip(), password)
     if session is None:
-        await _register_failure(keys, now)
-        locked = await _locked_minutes(keys, now)
+        _register_failure(keys, now)
+        locked = _locked_minutes(keys, now)
         return LoginResult(session=None, locked_minutes=locked)
-    await LoginThrottle.filter(key=keys[0][0]).delete()
+    LoginThrottle.objects.filter(key=keys[0][0]).delete()
     return LoginResult(session=session)
 
 
-async def revoke_sessions(user: User) -> None:
+def revoke_sessions(user: User) -> None:
     """Invalida todos os tokens de sessão do usuário (logout em todos os dispositivos)."""
-    await User.filter(id=user.id).update(session_version=F("session_version") + 1)
+    User.objects.filter(id=user.id).update(session_version=F("session_version") + 1)
